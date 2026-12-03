@@ -3,8 +3,8 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { initialize, Navigator, Router, type GraphData, type RouteRequest } from './index.js';
 
 const graph: GraphData = {
-  format: 'wayfind-graph/1', nodes: [[0, 0], [0.001, 0], [0.001, 0.001]],
-  edges: [[0, 1, 111, 3, 0], [1, 2, 111, 3, 1]], shapes: [[], []],
+  format: 'wayfind-graph/2', nodes: [[0, 0, 0, 0], [0.001, 0, 0, 0], [0.001, 0.001, 0, 0]],
+  edges: [[0, 1, 111, 3, 0, 'path'], [1, 2, 111, 3, 1, 'path']], shapes: [[], []],
   names: ['甲路', '乙路'], flags: { walk: 1, bike: 2, steps: 4, connector: 8 },
   targets: { start: [0], end: [2] },
 };
@@ -18,9 +18,9 @@ describe('real WASM typed API', () => {
   it('rejects a parallel-road U-turn alternative and returns fewer routes', () => {
     const router = new Router({ ...graph,
       nodes: [[-200, 0], [-5, 0], [-5, -45], [5, -45], [5, 0], [200, 0]]
-        .map(([x, y]) => [x / 111195.0802335329, y / 111195.0802335329] as [number, number]),
-      edges: [[0, 5, 400, 3, -1], [0, 1, 195, 3, -1], [1, 2, 45, 3, -1],
-        [2, 3, 10, 3, -1], [3, 4, 45, 3, -1], [4, 5, 195, 3, -1]],
+        .map(([x, y]) => [x / 111195.0802335329, y / 111195.0802335329, 0, 0] as GraphData['nodes'][number]),
+      edges: [[0, 5, 400, 3, -1, 'path'], [0, 1, 195, 3, -1, 'path'], [1, 2, 45, 3, -1, 'path'],
+        [2, 3, 10, 3, -1, 'path'], [3, 4, 45, 3, -1, 'path'], [4, 5, 195, 3, -1, 'path']],
       shapes: [[], [], [], [], [], []], targets: { start: [0], end: [5] },
     });
     try {
@@ -36,9 +36,9 @@ describe('real WASM typed API', () => {
     for (let y = 0; y < 5; y++) {
       for (let x = 0; x < 5; x++) {
         const n = y * 5 + x;
-        nodes.push([x * 100 / 111195.0802335329, y * 100 / 111195.0802335329]);
-        if (x < 4) edges.push([n, n + 1, 100, 3, -1]);
-        if (y < 4) edges.push([n, n + 5, 100, 3, -1]);
+        nodes.push([x * 100 / 111195.0802335329, y * 100 / 111195.0802335329, 0, 0]);
+        if (x < 4) edges.push([n, n + 1, 100, 3, -1, 'path']);
+        if (y < 4) edges.push([n, n + 5, 100, 3, -1, 'path']);
       }
     }
     const router = new Router({ ...graph, nodes, edges, shapes: edges.map(() => []),
@@ -56,30 +56,57 @@ describe('real WASM typed API', () => {
       const route = router.route(request).routes[0];
       expect(route.distance_m).toBe(222);
       expect(route.duration_s).toBeCloseTo(177.6);
-      expect(route.geometry).toEqual(graph.nodes);
+      expect(route.geometry).toEqual(graph.nodes.map(([lon, lat]) => [lon, lat]));
       expect(route.maneuvers.map(m => m.type)).toEqual(['depart', 'turn', 'arrive']);
       expect(route.maneuvers[1].modifier).toBe('left');
       expect(route.maneuvers[1].instruction).toBe('左转进入乙路，前行 100 米到达');
       const nav = new Navigator(route);
       try {
-        expect(nav.update(0, 0, 5, null, 0).voice_prompts[0].stage).toBe('depart');
-        expect(nav.update(0.001, 0.001, 5, undefined, 180_000).arrived).toBe(true);
-        expect(nav.update(0.001, 0.001, 5, 0, 181_000).voice_prompts).toEqual([]);
+        expect(nav.update(0, 0, 0, 5, null, 0).voice_prompts[0].stage).toBe('depart');
+        expect(nav.update(0.001, 0.001, 0, 5, undefined, 180_000).arrived).toBe(true);
+        expect(nav.update(0.001, 0.001, 0, 5, 0, 181_000).voice_prompts).toEqual([]);
+      } finally { nav.free(); }
+    } finally { router.free(); }
+  });
+
+  it('retains lift landings and requires the same floor for room arrival', () => {
+    const router = new Router({
+      ...graph,
+      nodes: [[0, 0, -1, -3, 'hall'], [0.0001, 0, -1, -3, 'hall'],
+        [0.0001, 0, 1, 0, 'hall'], [0.0002, 0, 1, 0, 'hall'], [0.0002, 0, 1, 0, 'hall']],
+      edges: [[0, 1, 11, 1, -1, 'path'], [1, 2, 3, 1, -1, 'lift'],
+        [2, 3, 11, 1, -1, 'path'], [3, 4, 0, 1, -1, 'door']],
+      shapes: [[], [], [], []], targets: { '阅览室': [4] }, room_targets: ['阅览室'],
+    });
+    try {
+      const route = router.route({ origin: { position: [0.00005, 0], level: -1 },
+        destination: { type: 'target', id: '阅览室' }, avoid_steps: true }).routes[0];
+      expect(route.segments.find(s => s.kind === 'lift')).toMatchObject({
+        from_level: -1, to_level: 1, duration_s: 27.5,
+      });
+      expect(route.path.at(-1)).toEqual({ position: [0.0002, 0], level: 1, heightM: 0, building: 'hall' });
+      expect(route.maneuvers.find(m => m.type === 'lift')?.instruction).toContain('电梯');
+      const nav = new Navigator(route);
+      try {
+        expect(() => nav.update(0.00005, 0, -1.5, 1, null, 0)).toThrow();
+        expect(nav.update(0.00005, 0, -1, 1, null, 0).matched_level).toBe(-1);
+        expect(nav.update(0.0002, 0, -1, 1, null, 30_000).arrived).toBe(false);
+        expect(nav.update(0.0002, 0, 1, 1, null, 60_000).arrived).toBe(true);
       } finally { nav.free(); }
     } finally { router.free(); }
   });
 
   it('propagates graph, request, snapping and navigation errors as exceptions', () => {
     expect(() => new Router('{}')).toThrow();
-    expect(() => new Router(JSON.stringify({ ...graph, format: 'wayfind-graph/2' }))).toThrow();
+    expect(() => new Router(JSON.stringify({ ...graph, format: 'wayfind-graph/1' }))).toThrow();
     expect(() => new Router({ ...graph, landmarks: [{ name: '', at: [0, 0] }] })).toThrow();
     expect(() => new Router({ ...graph, landmarks: [{ name: '甲广场', at: [0, 91] }] })).toThrow();
     const router = new Router(graph);
     try {
       expect(() => router.route({ ...request, destination: { type: 'target', id: 'missing' } })).toThrow();
-      expect(() => router.route({ ...request, origin: { type: 'position', position: [1, 1] } })).toThrow();
+      expect(() => router.route({ ...request, origin: { type: 'position', level: 0, position: [1, 1] } })).toThrow();
       const nav = new Navigator(router.route(request).routes[0]);
-      try { expect(() => nav.update(NaN, 0, 5, null, 0)).toThrow(); }
+      try { expect(() => nav.update(NaN, 0, 0, 5, null, 0)).toThrow(); }
       finally { nav.free(); }
       expect(() => new Navigator('{}')).toThrow();
     } finally { router.free(); }
@@ -94,10 +121,10 @@ describe('real WASM typed API', () => {
       expect(route.maneuvers[1].instruction).toBe('在甲广场北侧左转进入乙路，前行 100 米到达');
       const nav = new Navigator(route);
       try {
-        expect(nav.update(0.00015, 0, 1, null, 0).voice_prompts[0].stage).toBe('depart');
-        const advance = nav.update(0.0003, 0, 1, null, 12_000).voice_prompts;
+        expect(nav.update(0.00015, 0, 0, 1, null, 0).voice_prompts[0].stage).toBe('depart');
+        const advance = nav.update(0.0003, 0, 0, 1, null, 12_000).voice_prompts;
         expect(advance[0].text).toBe('80 米后在甲广场北侧左转进入乙路');
-        const arrival = nav.update(0.001, 0.001, 1, null, 200_000).voice_prompts;
+        const arrival = nav.update(0.001, 0.001, 0, 1, null, 200_000).voice_prompts;
         expect(arrival[0].text).toBe('已到达end附近，入口在您的前方');
       } finally { nav.free(); }
     } finally { router.free(); }
@@ -106,8 +133,8 @@ describe('real WASM typed API', () => {
   it('uses position projections, supports bike mode and ignores graph extensions', () => {
     const router = new Router(JSON.stringify({ ...graph, extension: { version: 10 } }));
     try {
-      const route = router.route({ origin: { type: 'position', position: [0.0002, 0.00005] },
-        destination: { type: 'position', position: [0.0008, 0.00005] }, mode: 'bike', alternatives: 3 }).routes[0];
+      const route = router.route({ origin: { type: 'position', level: 0, position: [0.0002, 0.00005] },
+        destination: { type: 'position', level: 0, position: [0.0008, 0.00005] }, mode: 'bike', alternatives: 3 }).routes[0];
       expect(route.distance_m).toBeCloseTo(77.72, 1);
       expect(route.geometry).toHaveLength(4);
       expect(route.duration_s).toBeLessThan(route.distance_m / 1.25);

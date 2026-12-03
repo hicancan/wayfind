@@ -250,9 +250,15 @@ fn entrance_spurs_and_short_joins_use_sixty_degree_threshold() {
                 ],
                 &[(0, 1, 100.0, 3, 0), (1, 2, 100.0, 3, 0)],
             );
-            d.nodes.push(p(100.0, 4.0));
-            d.edges
-                .push((1, 3, if flags == 11 { 100.0 } else { 4.0 }, flags, -1));
+            d.nodes.push(node(100.0, 4.0));
+            d.edges.push((
+                1,
+                3,
+                if flags == 11 { 100.0 } else { 4.0 },
+                flags,
+                -1,
+                crate::EdgeKind::Path,
+            ));
             d.shapes.push(vec![]);
             let r = one(
                 &Graph::from_data(d).unwrap(),

@@ -113,6 +113,34 @@ fn grid_keeps_three_genuine_alternatives_in_both_modes() {
 }
 
 #[test]
+fn a_vertical_transfer_can_reverse_map_heading_without_a_u_turn() {
+    let mut d = data(
+        &[(0.0, 0.0), (85.0, 0.0), (85.0, 0.0), (0.0, 0.0)],
+        &[(0, 1, 85.0, 1, -1), (1, 2, 3.0, 5, -1), (2, 3, 85.0, 1, -1)],
+    );
+    for (node, level, elev) in [(0, 1, 0.0), (1, 1, 0.0), (2, 2, 3.0), (3, 2, 3.0)] {
+        d.nodes[node].2 = level;
+        d.nodes[node].3 = elev;
+        d.nodes[node].4 = Some("hall".into());
+    }
+    let g = Graph::from_data(d.clone()).unwrap();
+    let r = request(target("start"), target("end"));
+    let path = forward(&[0, 1, 2]);
+    let route = path_route(&g, &path, &r);
+    assert_eq!(g.no_uturn(&path, &route), None);
+
+    for (node, level, elev) in [(2, 1, 0.0), (3, 1, 0.0)] {
+        d.nodes[node].2 = level;
+        d.nodes[node].3 = elev;
+    }
+    d.edges[1].5 = EdgeKind::Path;
+    d.edges[1].3 = 1;
+    let g = Graph::from_data(d).unwrap();
+    let route = path_route(&g, &path, &r);
+    assert_eq!(g.no_uturn(&path, &route), Some(Rejection::Reversal));
+}
+
+#[test]
 fn local_windows_reject_small_shortcuts_and_respect_tolerance_and_access() {
     let mut d = data(
         &[
@@ -150,6 +178,7 @@ fn local_windows_reject_small_shortcuts_and_respect_tolerance_and_access() {
         .locally_optimal(&path, &r, 360.0));
     d.edges[4].2 = 20.0;
     d.edges[4].3 = 5; // walking stairs: compare time, not metres
+    d.edges[4].5 = EdgeKind::Stairs;
     let g = Graph::from_data(d).unwrap();
     assert!(!g.locally_optimal(&path, &r, 360.0));
     r.avoid_steps = true;
@@ -325,6 +354,8 @@ fn audit_local_windows(g: &Graph, path: &[Traversal], r: &RouteRequest, best: f6
         true_position: None,
         nodes: vec![],
         snap: Some(Snap {
+            level: 0,
+            height_m: 0.0,
             position: g.edges[s.edge].point(s.fraction),
             edge: s.edge,
             fraction: s.fraction,
@@ -421,10 +452,10 @@ fn optional_external_graph_three_hundred_alternative_pairs() {
 fn an_alternative_may_not_go_out_on_a_public_road_when_the_best_route_stays_inside() {
     // Two parallel ways of similar length between the same ends; one is a public road.
     let data = serde_json::json!({
-        "format": "wayfind-graph/1",
+        "format": "wayfind-graph/2",
         "flags": {"walk": 1, "bike": 2, "steps": 4, "connector": 8, "public": 16},
-        "nodes": [[118.9000, 32.1000], [118.9010, 32.1000], [118.9005, 32.1004], [118.9005, 32.0996]],
-        "edges": [[0, 2, 60.0, 3, -1], [2, 1, 60.0, 3, -1], [0, 3, 62.0, 19, -1], [3, 1, 62.0, 19, -1]],
+        "nodes": [[118.9000, 32.1000, 0, 0], [118.9010, 32.1000, 0, 0], [118.9005, 32.1004, 0, 0], [118.9005, 32.0996, 0, 0]],
+        "edges": [[0, 2, 60.0, 3, -1, "path"], [2, 1, 60.0, 3, -1, "path"], [0, 3, 62.0, 19, -1, "path"], [3, 1, 62.0, 19, -1, "path"]],
         "shapes": [
             [[118.9000, 32.1000], [118.9005, 32.1004]], [[118.9005, 32.1004], [118.9010, 32.1000]],
             [[118.9000, 32.1000], [118.9005, 32.0996]], [[118.9005, 32.0996], [118.9010, 32.1000]]

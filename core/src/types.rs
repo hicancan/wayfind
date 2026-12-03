@@ -3,6 +3,27 @@ use serde::{Deserialize, Serialize};
 /// `[longitude, latitude]` in WGS84 degrees.
 pub type Position = [f64; 2];
 
+/// One vertex's walking surface, in the common vertical datum chosen by the caller.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutePoint {
+    pub position: Position,
+    pub level: i32,
+    pub height_m: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub building: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    #[default]
+    Path,
+    Door,
+    Stairs,
+    Lift,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -11,11 +32,41 @@ pub enum Mode {
     Bike,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Endpoint {
-    Position { position: Position },
+    Position { position: Position, level: i32 },
     Target { id: String },
+}
+
+impl<'de> Deserialize<'de> for Endpoint {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Tagged {
+            Position { position: Position, level: i32 },
+            Target { id: String },
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Located {
+            position: Position,
+            level: i32,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Tagged(Tagged),
+            Located(Located),
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Tagged(Tagged::Position { position, level })
+            | Wire::Located(Located { position, level }) => Endpoint::Position { position, level },
+            Wire::Tagged(Tagged::Target { id }) => Endpoint::Target { id },
+        })
+    }
 }
 
 fn snap_default() -> f64 {
@@ -43,6 +94,8 @@ pub struct RouteRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snap {
     pub position: Position,
+    pub level: i32,
+    pub height_m: f64,
     pub edge: usize,
     /// Along the stored edge orientation a -> b, in declared edge metres.
     pub offset_m: f64,
@@ -61,12 +114,23 @@ pub struct Route {
     /// Dominant accumulated way, or the landmark best describing an unnamed stretch.
     pub via: String,
     pub geometry: Vec<Position>,
+    /// Same vertices as geometry, including coincident positions on distinct levels.
+    pub path: Vec<RoutePoint>,
     /// Route distance at each geometry vertex; uses supplied edge lengths.
     pub geometry_offsets_m: Vec<f64>,
     pub distance_m: f64,
     pub duration_s: f64,
     pub segments: Vec<RouteSegment>,
     pub maneuvers: Vec<Maneuver>,
+}
+
+impl Route {
+    pub(crate) fn level_leg_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.segments
+            .iter()
+            .filter(|s| s.from_level == s.to_level)
+            .flat_map(|s| s.geometry_start..s.geometry_end)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,6 +143,9 @@ pub struct RouteSegment {
     pub edge: Option<usize>,
     pub name: Option<String>,
     pub steps: bool,
+    pub kind: EdgeKind,
+    pub from_level: i32,
+    pub to_level: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +154,11 @@ pub enum ManeuverType {
     Depart,
     Turn,
     Continue,
+    Door,
     Stairs,
+    Lift,
+    ExitStairs,
+    ExitLift,
     Arrive,
 }
 
@@ -147,6 +218,13 @@ pub struct Maneuver {
     pub way_name: Option<String>,
     #[serde(default)]
     pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_level: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_level: Option<i32>,
+    /// The target identifies a room rather than the whole site or building.
+    #[serde(default)]
+    pub room: bool,
     #[serde(default)]
     pub landmark: Option<ManeuverLandmark>,
     /// True on the last instruction before arrival.
@@ -186,6 +264,7 @@ pub struct NavigationUpdate {
     pub distance_remaining_m: f64,
     pub eta_s: f64,
     pub matched_position: Position,
+    pub matched_level: i32,
     pub matched_distance_m: f64,
     pub current: ManeuverDistance,
     pub next: Option<ManeuverDistance>,

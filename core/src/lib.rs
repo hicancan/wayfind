@@ -9,7 +9,7 @@ mod summary;
 mod types;
 
 pub use geo::{bearing, haversine};
-pub use graph::{Flags, Graph, GraphData, Landmark};
+pub use graph::{Flags, Graph, GraphData, GraphNode, Landmark};
 pub use navigation::Navigator;
 pub use types::*;
 

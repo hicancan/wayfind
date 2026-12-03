@@ -41,12 +41,23 @@ impl Navigator {
         &mut self,
         lon: f64,
         lat: f64,
+        level: f64,
         accuracy_m: f64,
         heading_deg: Option<f64>,
         timestamp_ms: f64,
     ) -> Result<String, JsValue> {
+        if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&level) || level.fract() != 0.0 {
+            return Err(error("navigation level must be a signed integer"));
+        }
         self.inner
-            .update_json(lon, lat, accuracy_m, heading_deg, timestamp_ms)
+            .update_json(
+                lon,
+                lat,
+                level as i32,
+                accuracy_m,
+                heading_deg,
+                timestamp_ms,
+            )
             .map_err(error)
     }
 }

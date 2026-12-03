@@ -38,10 +38,12 @@ fn local_graph_guidance_spacing_count_and_distances() {
             .expect("external guidance route")
             .routes
             .remove(0);
-        assert!(
-            route.maneuvers.len() <= 10,
-            "external route has too many maneuvers"
-        );
+        if route.path.iter().all(|p| p.level == 0) {
+            assert!(
+                route.maneuvers.len() <= 10,
+                "external outdoor route has too many maneuvers"
+            );
+        }
         for m in &route.maneuvers {
             if m.kind == ManeuverType::Turn {
                 assert!(
@@ -54,7 +56,11 @@ fn local_graph_guidance_spacing_count_and_distances() {
         }
         for pair in route.maneuvers.windows(2) {
             assert!(
-                pair[1].kind == ManeuverType::Arrive || pair[1].offset_m - pair[0].offset_m >= 10.0
+                !matches!(
+                    pair[0].kind,
+                    ManeuverType::Depart | ManeuverType::Turn | ManeuverType::Continue
+                ) || !matches!(pair[1].kind, ManeuverType::Turn | ManeuverType::Continue)
+                    || pair[1].offset_m - pair[0].offset_m >= 10.0
             );
         }
         assert!(Navigator::new(route).is_ok());

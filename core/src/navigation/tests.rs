@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 fn update(nav: &mut Navigator, x: f64, y: f64, ms: f64) -> NavigationUpdate {
     let pos = p(x, y);
-    nav.update(pos[0], pos[1], 4.0, Some(90.0), ms).unwrap()
+    nav.update(pos[0], pos[1], 0, 4.0, Some(90.0), ms).unwrap()
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn off_route_consecutive_fixes_timeout_accuracy_and_recovery() {
     let pos = p(40.0, 35.0);
     for t in 0..5 {
         assert!(
-            !nav.update(pos[0], pos[1], 20.0, None, t as f64 * 5000.0)
+            !nav.update(pos[0], pos[1], 0, 20.0, None, t as f64 * 5000.0)
                 .unwrap()
                 .off_route
         );
@@ -157,12 +157,12 @@ fn invalid_updates_and_serialized_routes_return_errors_without_changing_session(
     let route = one(&g, &request(target("start"), target("end")));
     let json = serde_json::to_string(&route).unwrap();
     let mut nav = Navigator::from_json(&json).unwrap();
-    assert!(nav.update(f64::NAN, 0.0, 5.0, None, 0.0).is_err());
-    assert!(nav.update(0.0, 0.0, -1.0, None, 0.0).is_err());
-    assert!(nav.update(0.0, 0.0, 5.0, Some(f64::NAN), 0.0).is_err());
-    assert!(nav.update(0.0, 0.0, 5.0, None, 0.5).is_err());
+    assert!(nav.update(f64::NAN, 0.0, 0, 5.0, None, 0.0).is_err());
+    assert!(nav.update(0.0, 0.0, 0, -1.0, None, 0.0).is_err());
+    assert!(nav.update(0.0, 0.0, 0, 5.0, Some(f64::NAN), 0.0).is_err());
+    assert!(nav.update(0.0, 0.0, 0, 5.0, None, 0.5).is_err());
     update(&mut nav, 10.0, 0.0, 1000.0);
-    assert!(nav.update(0.0, 0.0, 5.0, None, 999.0).is_err());
+    assert!(nav.update(0.0, 0.0, 0, 5.0, None, 999.0).is_err());
     assert!(serde_json::to_string(&nav).is_ok());
     for field in ["geometry", "geometry_offsets_m", "segments", "maneuvers"] {
         let mut value = serde_json::to_value(&route).unwrap();

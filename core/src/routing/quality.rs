@@ -73,10 +73,11 @@ impl Graph {
         // Compare arms separated by up to 30 m, including shape vertices and
         // short cross-links. Checking just adjacent turns misses two 90° turns.
         let arms: Vec<_> = route
-            .geometry
-            .windows(2)
-            .enumerate()
-            .filter(|(_, p)| geo::haversine(p[0], p[1]) > EPS)
+            .level_leg_indices()
+            .map(|i| (i, &route.geometry[i..=i + 1]))
+            .filter(|(i, p)| {
+                same_layer(&route.path[*i], &route.path[*i + 1]) && geo::haversine(p[0], p[1]) > EPS
+            })
             .map(|(i, p)| (i, geo::bearing(p[0], p[1])))
             .collect();
         for (k, &(i, after)) in arms.iter().enumerate() {
@@ -86,7 +87,9 @@ impl Graph {
                 {
                     break;
                 }
-                if geo::angle(before, after).abs() > 150.0 + EPS {
+                if same_layer(&route.path[i], &route.path[j])
+                    && geo::angle(before, after).abs() > 150.0 + EPS
+                {
                     return Some(Rejection::Reversal);
                 }
             }
@@ -101,13 +104,17 @@ impl Graph {
         let mut samples = Vec::new();
         let mut cost = 0.0;
         for t in path {
-            let duration = t.distance(self) / self.edges[t.edge].speed(mode);
+            let duration = t.duration(self, mode);
             samples.push(Sample {
                 edge: t.edge,
                 fraction: t.from,
                 cost,
             });
-            let parts = (duration / (limit / 8.0)).ceil().max(1.0) as usize;
+            let parts = if self.edges[t.edge].discrete() {
+                1
+            } else {
+                (duration / (limit / 8.0)).ceil().max(1.0) as usize
+            };
             for part in 1..=parts {
                 let f = part as f64 / parts as f64;
                 samples.push(Sample {
@@ -147,11 +154,10 @@ impl Graph {
             let distances = self.local_distances(*start, request, bound);
             for end in ends {
                 let e = &self.edges[end.edge];
-                let seconds = e.metres / e.speed(request.mode);
-                let mut shortest = (distances[e.a] + end.fraction * seconds)
-                    .min(distances[e.b] + (1.0 - end.fraction) * seconds);
+                let mut shortest = (distances[e.a] + e.seconds(request.mode, 0.0, end.fraction))
+                    .min(distances[e.b] + e.seconds(request.mode, 1.0, end.fraction));
                 if start.edge == end.edge {
-                    shortest = shortest.min((end.fraction - start.fraction).abs() * seconds);
+                    shortest = shortest.min(e.seconds(request.mode, start.fraction, end.fraction));
                 }
                 if end.cost - start.cost > shortest * LOCAL_TOLERANCE + EPS {
                     return false;
@@ -165,10 +171,9 @@ impl Graph {
         let mut distance = vec![f64::INFINITY; self.nodes.len()];
         let mut queue = BinaryHeap::new();
         let edge = &self.edges[start.edge];
-        let seconds = edge.metres / edge.speed(request.mode);
         for (node, cost) in [
-            (edge.a, start.fraction * seconds),
-            (edge.b, (1.0 - start.fraction) * seconds),
+            (edge.a, edge.seconds(request.mode, start.fraction, 0.0)),
+            (edge.b, edge.seconds(request.mode, start.fraction, 1.0)),
         ] {
             if cost <= bound && cost < distance[node] {
                 distance[node] = cost;
@@ -188,7 +193,8 @@ impl Graph {
                 if !e.usable(request.mode, request.avoid_steps) {
                     continue;
                 }
-                let cost = entry.cost + e.metres / e.speed(request.mode);
+                let from = if e.a == entry.node { 0.0 } else { 1.0 };
+                let cost = entry.cost + e.seconds(request.mode, from, 1.0 - from);
                 if cost <= bound && cost < distance[next] {
                     distance[next] = cost;
                     queue.push(Entry {
@@ -208,6 +214,8 @@ struct SpatialSegment {
     b: [f64; 3],
     start: f64,
     end: f64,
+    level: i32,
+    building: Option<String>,
 }
 
 impl RTreeObject for SpatialSegment {
@@ -225,7 +233,12 @@ fn near_return(route: &Route) -> bool {
         return false;
     }
     let mut index = RTree::<SpatialSegment>::new();
-    for (i, points) in route.geometry.windows(2).enumerate() {
+    for i in route.level_leg_indices() {
+        let points = &route.geometry[i..=i + 1];
+        let left = &route.path[i];
+        if !same_layer(left, &route.path[i + 1]) {
+            continue;
+        }
         // Approximate spherical arcs with <= 50 m chords (sag < 0.00005 m).
         // Continuous segment comparisons catch returns between sparse vertices.
         let parts = (geo::haversine(points[0], points[1]) / 50.0)
@@ -243,6 +256,8 @@ fn near_return(route: &Route) -> bool {
                 b: geo::xyz(geo::interpolate(points[0], points[1], to)),
                 start: offset(from),
                 end: offset(to),
+                level: left.level,
+                building: left.building.clone(),
             };
             if segment.end - segment.start > RETURN_TRAVEL_M + EPS
                 && segments_return(&segment, &segment)
@@ -252,7 +267,9 @@ fn near_return(route: &Route) -> bool {
             if index
                 .locate_in_envelope_intersecting(&segment.envelope())
                 .any(|old| {
-                    segment.end - old.start > RETURN_TRAVEL_M + EPS
+                    segment.level == old.level
+                        && segment.building == old.building
+                        && segment.end - old.start > RETURN_TRAVEL_M + EPS
                         && segments_return(old, &segment)
                 })
             {
@@ -262,6 +279,10 @@ fn near_return(route: &Route) -> bool {
         }
     }
     false
+}
+
+fn same_layer(a: &RoutePoint, b: &RoutePoint) -> bool {
+    a.level == b.level && a.building == b.building
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {

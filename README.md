@@ -1,58 +1,78 @@
 # wayfind
 
-A place-independent Rust kernel for walking and cycling on small networks.
-Load a graph, route between positions or multi-entrance targets, then feed GPS
-fixes into a navigation session. All semantics and Simplified Chinese guidance
-live in `core`; WASM, Kotlin and TypeScript share the same JSON protocol.
+A place-independent Rust kernel for walking and cycling on connected outdoor
+and indoor networks. Route between level-qualified positions or multi-entry
+targets, then feed location and floor fixes into a navigation session. The
+routing, floor logic and Simplified Chinese guidance live in `core`; WebAssembly,
+TypeScript, Kotlin and C# use the same JSON protocol.
 
 ```text
 core/     graph validation, spatial index, A*, alternatives, guidance, navigation
 wasm/     wasm-bindgen Router and Navigator
 native/   UniFFI 0.32 Router and Navigator for Android (Kotlin) and Windows (C#)
-js/       typed ESM npm package and real WASM tests
+js/       typed ESM package and real WebAssembly tests
+python/   authoring-time outdoor topology and indoor graph builder
 ```
 
-Only `wayfind-graph/1` JSON is accepted. Unknown top-level fields are ignored.
-Coordinates are `[longitude, latitude]` in WGS84; edges are undirected and use
-the supplied nonnegative metre lengths. Shapes contain each edge's interior
-points in a → b order. A name index of `-1` means unnamed.
+Only `wayfind-graph/2` JSON is accepted. Unknown top-level fields are ignored.
+Nodes are `[longitude, latitude, level, height_m, building?]`. Coordinates
+are WGS84. Levels are signed integers: 0 means outdoors, 1 and above are
+building floors, negative levels are basements. `height_m` is the local
+walking-surface elevation in metres, measured from one datum chosen by the
+caller. A supplied building is a stable identifier, never an outdoor field.
+An edge is `[a, b, metres, flags, name_index, kind]`; direction is inferred
+when the undirected edge is traversed. A name index of `-1` means unnamed.
+Shapes contain only intermediate WGS84 positions in a → b order. A pair of
+distinct nodes may share coordinates, including two landings above one another.
 
 ```json
 {
-  "format": "wayfind-graph/1",
-  "nodes": [[0, 0], [0.001, 0]],
-  "edges": [[0, 1, 111, 3, 0]],
-  "shapes": [[]],
+  "format": "wayfind-graph/2",
+  "nodes": [[0, 0, 0, 0], [0.0001, 0, 0, 0], [0.0001, 0, 1, 0, "hall"],
+            [0.0002, 0, 1, 0, "hall"], [0.0002, 0, 2, 3, "hall"],
+            [0.0003, 0, 2, 3, "hall"], [0.0003, 0, 2, 3, "hall"]],
+  "edges": [[0, 1, 11, 3, 0, "path"], [1, 2, 0, 1, -1, "door"], [2, 3, 11, 1, -1, "path"],
+            [3, 4, 3, 1, -1, "lift"], [4, 5, 11, 1, -1, "path"], [5, 6, 0, 1, -1, "door"]],
+  "shapes": [[], [], [], [], [], []],
   "names": ["甲路"],
   "flags": {"walk": 1, "bike": 2, "steps": 4, "connector": 8, "public": 16},
-  "targets": {"start": [0], "end": [1]},
-  "landmarks": [{"name": "甲广场", "at": [0.0005, 0.0001]}]
+  "targets": {"gate": [0], "阅览室": [6]},
+  "room_targets": ["阅览室"]
 }
 ```
 
-`landmarks` is optional (omitted means none). Each entry names a visible
-building, square, gate or other feature at a valid WGS84 `[longitude, latitude]`.
-Names must contain non-whitespace text; malformed entries, invalid coordinates
-and `null` are errors. Graphs, target ids, road names and landmarks come from
-callers; no place data is bundled.
+A room target lists all usable door nodes in `targets`; the route chooses
+the best across all of them. The optional `room_targets` array marks target
+IDs for room-specific arrival text. Optional `landmarks` entries have a
+non-blank `name` and valid WGS84 `at` position. Neither data nor geographic
+assumptions are bundled. Use the [graph builder](python/) to author v2.
 
-Flags grant walk/bike access; bike always excludes stairs. `avoid_steps` also
-excludes them for walkers. Time costs use 1.25 m/s walking, 4.2 m/s cycling,
-0.6 m/s on stairs, and 1.25 m/s on connectors in either mode. Positions snap
-to usable edges using a spherical R-tree index. Off-network connectors to the
-true endpoints are included in route geometry, distance and time.
+`path` and inner `door` edges never change floors. At-grade exterior
+doors may cross between 0 and a building level within a 0.30 m elevation
+difference; this marks entry or exit, not vertical travel. Only `stairs`
+and `lift` carry vertical travel. Snap candidates have both ends on the
+requested level. Off-network connectors stay on that level and contribute
+geometry, distance and time.
+
+Time uses 1.25 m/s walking, 4.2 m/s cycling, and 1.25 m/s on connectors
+in both modes. Doors add 1 second to walking traversal. Stairs use 0.55 m/s
+up, 0.75 m/s down, and 0.6 m/s without measured rise. Lift edges cost a
+25-second wait plus travel at 1.2 m/s using at least the absolute rise.
+A lift edge represents one ride, so publish direct edges between served
+stops without taking more than one boarding wait per ride. Bike mode
+excludes stairs and lifts; `avoid_steps` also excludes stairs for walking.
 
 ```ts
 import { initialize, Router, Navigator } from 'wayfind';
 await initialize(); // Node: pass WASM bytes read with fs.readFile instead
 const router = new Router(graphJson);
 const { routes } = router.route({
-  origin: { type: 'position', position: [0.0001, 0] },
-  destination: { type: 'target', id: 'end' },
+  origin: { position: [0.00005, 0], level: 0 },
+  destination: { type: 'target', id: '阅览室' },
   mode: 'walk', avoid_steps: false, max_snap_distance_m: 100, alternatives: 3,
 });
 const navigator = new Navigator(routes[0]);
-const update = navigator.update(0.0001, 0, 5, null, 0);
+const update = navigator.update(0.00005, 0, 0, 5, null, 0);
 console.log(update.next, update.voice_prompts, update.off_route, update.arrived);
 navigator.free();
 router.free();
@@ -76,8 +96,9 @@ candidates must pass all of these checks in `core`:
 - No repeated graph node, bearing reversal greater than 150° between arms
   separated by up to 30 m of travel (including shapes and short cross-links), or
   return within 15 m of an earlier point after more than 60 m of travel.
-  Proximity checks compare continuous geometry segments, including their
-  interiors, with a 0.1 mm conservative numerical allowance.
+  Geometry checks compare like levels and buildings, so a legitimate turn
+  back on another floor is not rejected. They compare continuous segments
+  with a 0.1 mm conservative numerical allowance.
 
 The best route remains the unpenalized shortest path. Sixteen penalty searches
 are attempted; this is not exhaustive enumeration. If fewer candidates pass,
@@ -86,8 +107,12 @@ continuous subpath; the geometric checks also reject detours where missing
 graph links leave no shorter network path.
 
 Route metrics use declared lengths; `geometry_offsets_m` maps vertices to those
-lengths. Maneuvers include bearings, offsets, next-maneuver distance and Chinese
-instructions. Turn bands are 15°/45°/135°, sampled over up to 10 m within each
+lengths. `geometry` is the XY projection of `path`, whose corresponding
+vertices are `{position, level, heightM, building?}`. Coincident landings on
+different floors are retained in both arrays. Route segments expose `kind`,
+`from_level` and `to_level`. Maneuvers include bearings, offsets, distance
+to the next maneuver and Chinese instructions for doors, floor changes, how
+to leave stairs or a lift, and which room has been reached. Turn bands are 15°/45°/135°, sampled over up to 10 m within each
 adjoining segment. Departure names its target and initial compass direction;
 arrival names its target and the entrance side, inferred from the final
 connector's bearing (or ahead when no side can be inferred). Turn/continue
@@ -114,23 +139,25 @@ Opposite turns on joins of at most 8 m cancel into continuing along the route
 or a slight turn. Unnamed joins of up to 25 m between nearly parallel arms
 receive the same treatment. Entrance spurs and short joins do not trigger
 minor turns below 60°; genuine junctions retain their turns and forks.
-Maneuver starts are at least 10 m apart except arrival. Close decisions that
-cannot cancel are retained in `following_actions` (kind, modifier, exact route
-offset, road name and landmark) and spoken together, including stairs. A turn
-folded into departure excludes the origin itself from its landmark choices.
+Ordinary maneuvers are spaced by 10 m; arrival and typed indoor actions can
+be closer. Close ordinary decisions that cannot cancel are retained in
+`following_actions` and spoken together. Outdoor turns can reference landmarks;
+a turn folded into departure excludes the origin from its landmark choices.
 `leads_to_arrival` marks the last instruction before arrival.
 
 Navigation timestamps are monotonic, nonnegative safe-integer milliseconds;
-heading may be null. Sessions tolerate jitter, constrain subsequent matching
-to a forward window and keep progress monotonic. They announce at 100 m
+heading may be null and every fix must supply a signed integer level.
+Sessions match only that floor (or the appropriate transfer landing), constrain
+subsequent matching to a forward window and keep progress monotonic. They announce at 100 m
 (bike: 200 m), 30 m and near the maneuver, once per stage; missed stages are
 coalesced. Off-route means over `max(20, 2 × accuracy)` metres away for three
-consecutive fixes or eight seconds. Arrival latches within 15 m of the true
-destination. ETA uses remaining planned segment times. Rerouting is the caller's
-responsibility; sessions do not fuse sensors or infer stair elevation.
+consecutive fixes or eight seconds. Outdoor arrival latches within 15 m of the true destination. Indoors it
+requires the destination floor, a distance within 4 m and no more than
+12 m left along the route. ETA uses remaining planned segment times.
+The caller supplies floor fixes and reroutes if needed.
 Voice prompts use the same landmark and target semantics, e.g.
-“100 米后在甲广场东侧右转”, “前方右转”, and “已到达end附近，入口在您的左侧”. Successive voice
-prompts require at least 10 m of progress except the arrival announcement.
+“100 米后在甲广场东侧右转”, “前方右转”, and “已到达end附近，入口在您的左侧”. Ordinary voice prompts require at least 10 m of progress;
+floor and door actions can be closer.
 
 On Windows use PowerShell 7, Rust stable with `wasm32-unknown-unknown`,
 `aarch64-linux-android` and `x86_64-linux-android`, wasm-pack, wasm-bindgen
@@ -160,8 +187,8 @@ repeated node, reversal, near-return, local optimality). Repeated penalty
 attempts at the same candidate count once.
 For optional guidance regression checks, also set `WAYFIND_SAMPLE_ORIGIN` to a
 target id and `WAYFIND_SAMPLE_DESTINATIONS` to a JSON array of destination ids.
-The walking routes must have at most 10 maneuvers, spaced by at least 10 m
-except arrival, and a distance in every turn instruction. Unset configuration
+Outdoor walking routes must have at most 10 maneuvers. Ordinary maneuvers
+are spaced by at least 10 m and turn instructions include distance. Unset configuration
 or an absent graph skips this check. For human review of any three routes:
 
 ```powershell
@@ -174,8 +201,11 @@ before the graph path for full response JSON with unrounded metrics.
 Android outputs are `native/build/jniLibs/{arm64-v8a,x86_64}`, the Windows library `native/build/windows/wayfind_native.dll`, and
 `native/build/kotlin`, package `top.hicancan.wayfind`. Override `-NdkPath`,
 `-JdkPath` or `-OutputDirectory` as needed. Add the native libraries and generated
-Kotlin to an app with JNA's Android AAR. Kotlin `Router(graphJson).route(requestJson)`
-returns response JSON; `Navigator(routeJson).update(lon, lat, accuracyM, headingDeg,
-timestampMs)` returns update JSON. Errors become exceptions on both platforms.
+Kotlin to an app with JNA's Android AAR. Kotlin and C# receive the same native metadata: `Router(graphJson)` accepts
+only v2 and routes return response JSON. `Navigator(routeJson)` updates with
+`(lon, lat, level, accuracyM, headingDeg, timestampMs)`, in that order.
+The level type is a signed 32-bit integer. Errors become exceptions.
+This is a breaking change for native and JavaScript consumers; regenerate native
+bindings against the matching library instead of mixing versions.
 
 Licensed under **AGPL-3.0-only**; see [LICENSE](LICENSE).

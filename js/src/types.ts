@@ -1,15 +1,18 @@
 export type Position = [longitude: number, latitude: number];
 export type Mode = 'walk' | 'bike';
-export type Endpoint = { type: 'position'; position: Position } | { type: 'target'; id: string };
+export type Endpoint = { type?: 'position'; position: Position; level: number } | { type: 'target'; id: string };
+export type EdgeKind = 'path' | 'door' | 'stairs' | 'lift';
+export interface RoutePoint { position: Position; level: number; heightM: number; building?: string }
 
 export interface GraphData {
-  format: 'wayfind-graph/1';
-  nodes: Position[];
-  edges: [a: number, b: number, metres: number, flags: number, name: number][];
+  format: 'wayfind-graph/2';
+  nodes: [longitude: number, latitude: number, level: number, heightM: number, building?: string][];
+  edges: [a: number, b: number, metres: number, flags: number, name: number, kind: EdgeKind][];
   shapes: Position[][];
   names: string[];
-  flags: { walk: 1; bike: 2; steps: 4; connector: 8 };
+  flags: { walk: 1; bike: 2; steps: 4; connector: 8; public?: 16 };
   targets: Record<string, number[]>;
+  room_targets?: string[];
   landmarks?: Landmark[];
 }
 
@@ -34,7 +37,7 @@ export interface RouteRequest {
   alternatives?: 1 | 2 | 3;
 }
 
-export type ManeuverType = 'depart' | 'turn' | 'continue' | 'stairs' | 'arrive';
+export type ManeuverType = 'depart' | 'turn' | 'continue' | 'door' | 'stairs' | 'lift' | 'exit_stairs' | 'exit_lift' | 'arrive';
 export type Modifier = 'ahead' | 'slight_left' | 'left' | 'sharp_left' | 'slight_right' | 'right' | 'sharp_right';
 export interface Maneuver {
   type: ManeuverType;
@@ -46,6 +49,9 @@ export interface Maneuver {
   distance_to_next_m: number;
   way_name: string | null;
   target_id: string | null;
+  from_level?: number;
+  to_level?: number;
+  room: boolean;
   landmark: ManeuverLandmark | null;
   leads_to_arrival: boolean;
   following_actions: ManeuverAction[];
@@ -60,12 +66,16 @@ export interface RouteSegment {
   edge: number | null;
   name: string | null;
   steps: boolean;
+  kind: EdgeKind;
+  from_level: number;
+  to_level: number;
 }
 
 export interface Route {
   mode: Mode;
   via: string;
   geometry: Position[];
+  path: RoutePoint[];
   geometry_offsets_m: number[];
   distance_m: number;
   duration_s: number;
@@ -82,6 +92,7 @@ export interface NavigationUpdate {
   distance_remaining_m: number;
   eta_s: number;
   matched_position: Position;
+  matched_level: number;
   matched_distance_m: number;
   current: ManeuverDistance;
   next: ManeuverDistance | null;

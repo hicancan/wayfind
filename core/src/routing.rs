@@ -4,7 +4,9 @@ use std::{
 };
 
 use crate::{
-    geo, graph::{PUBLIC, STEPS}, maneuvers, Endpoint, Error, Graph, Mode, Position, Result, Route,
+    geo,
+    graph::{Edge, PUBLIC},
+    maneuvers, EdgeKind, Endpoint, Error, Graph, Mode, Position, Result, Route, RoutePoint,
     RouteRequest, RouteResponse, RouteSegment, Snap,
 };
 
@@ -22,8 +24,11 @@ impl Traversal {
     fn distance(&self, graph: &Graph) -> f64 {
         (self.to - self.from).abs() * graph.edges[self.edge].metres
     }
+    fn duration(&self, graph: &Graph, mode: Mode) -> f64 {
+        graph.edges[self.edge].seconds(mode, self.from, self.to)
+    }
     fn cost(&self, graph: &Graph, mode: Mode, penalties: &[f64]) -> f64 {
-        self.distance(graph) / graph.edges[self.edge].speed(mode) * penalties[self.edge]
+        self.duration(graph, mode) * penalties[self.edge]
     }
 }
 
@@ -77,11 +82,12 @@ impl Graph {
                     .ok_or_else(|| Error::UnknownTarget(id.clone()))?
                     .clone(),
             }),
-            Endpoint::Position { position } => Ok(Resolved {
+            Endpoint::Position { position, level } => Ok(Resolved {
                 true_position: Some(*position),
                 nodes: vec![],
                 snap: Some(self.snap(
                     *position,
+                    *level,
                     request.mode,
                     request.avoid_steps,
                     request.max_snap_distance_m,
@@ -373,6 +379,7 @@ impl Graph {
             mode: request.mode,
             via: String::new(),
             geometry: Vec::new(),
+            path: Vec::new(),
             geometry_offsets_m: Vec::new(),
             distance_m: 0.0,
             duration_s: 0.0,
@@ -380,28 +387,41 @@ impl Graph {
             maneuvers: Vec::new(),
         };
         let start = origin
-            .true_position
-            .or_else(|| path.first().map(|t| self.edges[t.edge].point(t.from)))
-            .or_else(|| destination.snap.as_ref().map(|s| s.position))
+            .snap
+            .as_ref()
+            .map(|snap| {
+                let mut point = self.snap_point(snap);
+                point.position = origin.true_position.unwrap_or(snap.position);
+                point
+            })
+            .or_else(|| {
+                path.first().map(|t| {
+                    let edge = &self.edges[t.edge];
+                    self.path_point(edge, edge.point(t.from), t.from, t.from)
+                })
+            })
+            .or_else(|| destination.snap.as_ref().map(|s| self.snap_point(s)))
             .unwrap_or_else(|| {
-                self.nodes[origin
+                self.node_data[origin
                     .nodes
                     .iter()
                     .find(|n| destination.nodes.contains(n))
                     .copied()
                     .unwrap_or(origin.nodes[0])]
+                .route_point()
             });
-        route.geometry.push(start);
+        route.geometry.push(start.position);
+        route.path.push(start.clone());
         route.geometry_offsets_m.push(0.0);
-        if let (Some(true_point), Some(snap)) = (origin.true_position, &origin.snap) {
+        if let Some(snap) = &origin.snap {
             append(
                 &mut route,
-                vec![true_point, snap.position],
+                vec![start, self.snap_point(snap)],
                 snap.distance_m,
                 snap.distance_m / 1.25,
                 None,
                 None,
-                false,
+                EdgeKind::Path,
             );
         }
         for traversal in path {
@@ -412,49 +432,90 @@ impl Graph {
             let distance = traversal.distance(self);
             append(
                 &mut route,
-                edge.slice(traversal.from, traversal.to),
+                edge.slice(traversal.from, traversal.to)
+                    .into_iter()
+                    .map(|(p, f)| self.path_point(edge, p, f, traversal.from))
+                    .collect(),
                 distance,
-                distance / edge.speed(request.mode),
+                traversal.duration(self, request.mode),
                 Some(traversal.edge),
                 edge.name.clone(),
-                edge.flags & STEPS != 0,
+                edge.kind,
             );
         }
         if let (Some(true_point), Some(snap)) = (destination.true_position, &destination.snap) {
+            let point = self.snap_point(snap);
             append(
                 &mut route,
-                vec![snap.position, true_point],
+                vec![
+                    point.clone(),
+                    RoutePoint {
+                        position: true_point,
+                        ..point
+                    },
+                ],
                 snap.distance_m,
                 snap.distance_m / 1.25,
                 None,
                 None,
-                false,
+                EdgeKind::Path,
             );
         }
         route.maneuvers = maneuvers::generate(self, &route, request);
         route.via = crate::summary::via(self, &route, request);
         route
     }
+
+    fn snap_point(&self, snap: &Snap) -> RoutePoint {
+        self.path_point(
+            &self.edges[snap.edge],
+            snap.position,
+            snap.fraction,
+            snap.fraction,
+        )
+    }
+
+    fn path_point(&self, edge: &Edge, position: Position, fraction: f64, from: f64) -> RoutePoint {
+        let a = &self.node_data[edge.a];
+        let b = &self.node_data[edge.b];
+        // Crossing samples stay on the starting level until the next landing.
+        // Endpoint vertices always retain their own level, even with equal XY.
+        let owner = if fraction <= 1e-12 {
+            a
+        } else if fraction >= 1.0 - 1e-12 || from >= 1.0 - 1e-12 {
+            b
+        } else {
+            a
+        };
+        RoutePoint {
+            position,
+            level: owner.2,
+            height_m: a.3 * (1.0 - fraction) + b.3 * fraction,
+            building: owner.4.clone(),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn append(
     route: &mut Route,
-    points: Vec<Position>,
+    points: Vec<RoutePoint>,
     distance_m: f64,
     duration_s: f64,
     edge: Option<usize>,
     name: Option<String>,
-    steps: bool,
+    kind: EdgeKind,
 ) {
-    if distance_m < 1e-8 && points.iter().all(|p| geo::haversine(points[0], *p) < 1e-8) {
+    if distance_m < 1e-8 && duration_s < 1e-8 && points.iter().all(|p| p == &points[0]) {
         return;
     }
     let start = route.geometry.len() - 1;
-    let cumulative = geo::cumulative(&points);
+    let xy: Vec<_> = points.iter().map(|p| p.position).collect();
+    let cumulative = geo::cumulative(&xy);
     let length = cumulative.last().copied().unwrap_or(0.0);
     for (i, p) in points.iter().enumerate().skip(1) {
-        route.geometry.push(*p);
+        route.geometry.push(p.position);
+        route.path.push(p.clone());
         let fraction = if length > 0.0 {
             cumulative[i] / length
         } else {
@@ -471,7 +532,10 @@ fn append(
         duration_s,
         edge,
         name,
-        steps,
+        steps: kind == EdgeKind::Stairs,
+        kind,
+        from_level: points[0].level,
+        to_level: points[points.len() - 1].level,
     });
     route.distance_m += distance_m;
     route.duration_s += duration_s;

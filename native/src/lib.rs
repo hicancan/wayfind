@@ -59,6 +59,7 @@ impl Navigator {
         &self,
         lon: f64,
         lat: f64,
+        level: i32,
         accuracy_m: f64,
         heading_deg: Option<f64>,
         timestamp_ms: f64,
@@ -66,7 +67,7 @@ impl Navigator {
         self.inner
             .lock()
             .map_err(|_| error("navigation session lock poisoned"))?
-            .update_json(lon, lat, accuracy_m, heading_deg, timestamp_ms)
+            .update_json(lon, lat, level, accuracy_m, heading_deg, timestamp_ms)
             .map_err(error)
     }
 }
@@ -75,8 +76,8 @@ impl Navigator {
 mod tests {
     use super::*;
 
-    const GRAPH: &str = r#"{"format":"wayfind-graph/1","nodes":[[0,0],[0.002,0]],
-        "edges":[[0,1,222,3,-1]],"shapes":[[]],"names":[],
+    const GRAPH: &str = r#"{"format":"wayfind-graph/2","nodes":[[0,0,0,0],[0.002,0,0,0]],
+        "edges":[[0,1,222,3,-1,"path"]],"shapes":[[]],"names":[],
         "flags":{"walk":1,"bike":2,"steps":4,"connector":8},"targets":{"start":[0],"end":[1]}}"#;
     const REQUEST: &str =
         r#"{"origin":{"type":"target","id":"start"},"destination":{"type":"target","id":"end"}}"#;
@@ -90,13 +91,42 @@ mod tests {
         let navigator =
             Navigator::new(serde_json::to_string(&response.routes[0]).unwrap()).unwrap();
         let update: wayfind_core::NavigationUpdate =
-            serde_json::from_str(&navigator.update(0.0, 0.0, 5.0, None, 0.0).unwrap()).unwrap();
+            serde_json::from_str(&navigator.update(0.0, 0.0, 0, 5.0, None, 0.0).unwrap()).unwrap();
         assert!(!update.arrived);
         assert!(!update.voice_prompts.is_empty());
-        let update: wayfind_core::NavigationUpdate =
-            serde_json::from_str(&navigator.update(0.002, 0.0, 5.0, None, 180_000.0).unwrap())
-                .unwrap();
+        let update: wayfind_core::NavigationUpdate = serde_json::from_str(
+            &navigator
+                .update(0.002, 0.0, 0, 5.0, None, 180_000.0)
+                .unwrap(),
+        )
+        .unwrap();
         assert!(update.arrived);
+    }
+
+    #[test]
+    fn indoor_floor_changes_use_the_same_protocol() {
+        let graph = r#"{"format":"wayfind-graph/2","nodes":[[0,0,-1,-3,"hall"],[0.0001,0,-1,-3,"hall"],[0.0001,0,1,0,"hall"],[0.0002,0,1,0,"hall"]],
+            "edges":[[0,1,11,1,-1,"path"],[1,2,3,1,-1,"lift"],[2,3,11,1,-1,"path"]],"shapes":[[],[],[]],"names":[],
+            "flags":{"walk":1,"bike":2,"steps":4,"connector":8},"targets":{"end":[3]},"room_targets":["end"]}"#;
+        let router = Router::new(graph.into()).unwrap();
+        let origin = r#"{"origin":{"position":[0,0],"level":-1},"destination":{"type":"target","id":"end"}}"#;
+        let value: serde_json::Value =
+            serde_json::from_str(&router.route(origin.into()).unwrap()).unwrap();
+        let route = &value["routes"][0];
+        assert_eq!(route["path"][0]["heightM"], -3.0);
+        assert_eq!(route["path"][3]["level"], 1);
+        let navigator = Navigator::new(route.to_string()).unwrap();
+        let wrong_floor: serde_json::Value =
+            serde_json::from_str(&navigator.update(0.0002, 0.0, -1, 1.0, None, 0.0).unwrap())
+                .unwrap();
+        assert_eq!(wrong_floor["arrived"], false);
+        let right_floor: serde_json::Value = serde_json::from_str(
+            &navigator
+                .update(0.0002, 0.0, 1, 1.0, None, 50_000.0)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(right_floor["arrived"], true);
     }
 
     #[test]
@@ -108,7 +138,7 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&router.route(REQUEST.into()).unwrap()).unwrap();
         let navigator = Navigator::new(value["routes"][0].to_string()).unwrap();
-        assert!(navigator.update(0.0, 0.0, -1.0, None, 0.0).is_err());
-        assert!(navigator.update(0.0, 0.0, 5.0, None, 0.0).is_ok());
+        assert!(navigator.update(0.0, 0.0, 0, -1.0, None, 0.0).is_err());
+        assert!(navigator.update(0.0, 0.0, 0, 5.0, None, 0.0).is_ok());
     }
 }

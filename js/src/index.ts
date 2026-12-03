@@ -31,9 +31,10 @@ export class Navigator {
   constructor(route: Route | string) {
     this.inner = new WasmNavigator(typeof route === 'string' ? route : JSON.stringify(route));
   }
-  /** timestampMs is a monotonic, nonnegative safe integer. Heading is optional. */
-  update(lon: number, lat: number, accuracyM: number, headingDeg: number | null | undefined, timestampMs: number): NavigationUpdate {
-    return JSON.parse(this.inner.update(lon, lat, accuracyM, headingDeg ?? undefined, timestampMs)) as NavigationUpdate;
+  /** Level is an integer (0 outdoors); timestampMs is monotonic, nonnegative and exact. */
+  update(lon: number, lat: number, level: number, accuracyM: number, headingDeg: number | null | undefined, timestampMs: number): NavigationUpdate {
+    if (!Number.isInteger(level) || level < -2147483648 || level > 2147483647) throw new RangeError('invalid navigation level');
+    return JSON.parse(this.inner.update(lon, lat, level, accuracyM, headingDeg ?? undefined, timestampMs)) as NavigationUpdate;
   }
   free(): void { this.inner.free(); }
 }

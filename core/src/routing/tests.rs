@@ -95,7 +95,7 @@ fn zero_length_trip_disconnected_and_invalid_requests() {
     assert!(
         Navigator::new(zero)
             .unwrap()
-            .update(0.0, 0.0, 5.0, None, 0.0)
+            .update(0.0, 0.0, 0, 5.0, None, 0.0)
             .unwrap()
             .arrived
     );
@@ -306,13 +306,13 @@ fn straight_suppression_name_change_and_ambiguous_fork() {
     assert_eq!(route.maneuvers[1].kind, ManeuverType::Continue);
     assert_eq!(route.maneuvers[1].way_name.as_deref(), Some("乙路"));
     d.edges[1].4 = 0;
-    d.nodes.push(p(200.0, 30.0));
-    d.edges.push((1, 3, 110.0, 3, 0));
+    d.nodes.push(node(200.0, 30.0));
+    d.edges.push((1, 3, 110.0, 3, 0, crate::EdgeKind::Path));
     d.shapes.push(vec![]);
     assert_eq!(
         one(&Graph::from_data(d.clone()).unwrap(), &r).maneuvers[1].kind,
         ManeuverType::Continue
     );
-    d.nodes[3] = p(100.0, 100.0);
+    d.nodes[3] = node(100.0, 100.0);
     assert_eq!(one(&Graph::from_data(d).unwrap(), &r).maneuvers.len(), 2);
 }

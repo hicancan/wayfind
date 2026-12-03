@@ -30,6 +30,10 @@ fn action(kind: ManeuverType, modifier: Modifier) -> &'static str {
     match kind {
         ManeuverType::Turn => turn(modifier),
         ManeuverType::Stairs => "走楼梯",
+        ManeuverType::Lift => "乘电梯",
+        ManeuverType::Door => "穿过门",
+        ManeuverType::ExitLift => "出电梯",
+        ManeuverType::ExitStairs => "离开楼梯",
         ManeuverType::Continue => "沿路直行",
         ManeuverType::Depart => "出发",
         ManeuverType::Arrive => "到达",
@@ -71,7 +75,44 @@ fn arrival(m: &Maneuver, nearby: bool) -> String {
     };
     let start = if nearby { "已到达" } else { "到达" };
     let suffix = if nearby { "附近" } else { "" };
-    format!("{start}{destination}{suffix}，入口在您的{side}")
+    if m.room {
+        format!("{start}房间{destination}，门在您的{side}")
+    } else {
+        format!("{start}{destination}{suffix}，入口在您的{side}")
+    }
+}
+
+fn level_name(level: i32) -> String {
+    if level < 0 {
+        format!("地下{}层", level.unsigned_abs())
+    } else if level == 0 {
+        "室外".into()
+    } else {
+        format!("{level}层")
+    }
+}
+
+fn threshold_action(m: &Maneuver) -> String {
+    let verb = action(m.kind, m.modifier);
+    match (m.kind, m.from_level, m.to_level) {
+        (ManeuverType::Door, Some(0), Some(to)) if to != 0 => "从楼门进入建筑".into(),
+        (ManeuverType::Door, Some(from), Some(0)) if from != 0 => "从楼门走到室外".into(),
+        (ManeuverType::Stairs | ManeuverType::Lift, Some(from), Some(to)) if from != to => {
+            format!(
+                "{verb}{}到{}",
+                if to > from { "上" } else { "下" },
+                level_name(to)
+            )
+        }
+        (ManeuverType::ExitStairs | ManeuverType::ExitLift, _, _) => {
+            if m.modifier == Modifier::Ahead {
+                format!("{verb}后向{}走", direction(m.bearing_after))
+            } else {
+                format!("{verb}后{}", turn(m.modifier))
+            }
+        }
+        _ => verb.into(),
+    }
 }
 pub fn chinese(m: &Maneuver, mode: Mode) -> String {
     if m.kind == ManeuverType::Arrive {
@@ -85,6 +126,9 @@ pub fn chinese(m: &Maneuver, mode: Mode) -> String {
                 .target_id
                 .as_ref()
                 .map_or("出发".into(), |id| format!("从{id}出发"));
+            if m.from_level.is_some() && m.distance_to_next_m <= 1e-6 {
+                return from;
+            }
             let along = name.map_or(String::new(), |n| format!("沿{n}"));
             format!("{from}，{along}向{}", direction(m.bearing_after))
         }
@@ -92,7 +136,11 @@ pub fn chinese(m: &Maneuver, mode: Mode) -> String {
         ManeuverType::Continue => name.map_or("沿路直行".into(), |n| {
             format!("沿{n}向{}", direction(m.bearing_after))
         }),
-        ManeuverType::Stairs => "走楼梯".into(),
+        ManeuverType::Stairs
+        | ManeuverType::Lift
+        | ManeuverType::Door
+        | ManeuverType::ExitStairs
+        | ManeuverType::ExitLift => threshold_action(m),
         ManeuverType::Arrive => return arrival(m, false),
     };
     let mut last_offset = m.offset_m;
@@ -116,6 +164,9 @@ pub fn chinese(m: &Maneuver, mode: Mode) -> String {
         last_offset = following.offset_m;
     }
     let remaining = m.distance_to_next_m - (last_offset - m.offset_m);
+    if matches!(m.kind, ManeuverType::Stairs | ManeuverType::Lift) && m.from_level.is_some() {
+        return text;
+    }
     if remaining <= 1e-6 {
         if m.leads_to_arrival {
             text.push_str("，即可到达");
@@ -142,6 +193,8 @@ pub fn chinese_advance(m: &Maneuver, distance_m: f64) -> String {
         turn_action(m.modifier, m.way_name.as_deref(), m.landmark.as_ref())
     } else if m.kind == ManeuverType::Arrive {
         format!("到达{}", m.target_id.as_deref().unwrap_or("目的地"))
+    } else if m.from_level.is_some() {
+        threshold_action(m)
     } else {
         action(m.kind, m.modifier).into()
     };
@@ -182,6 +235,9 @@ mod tests {
             distance_to_next_m: 120.0,
             way_name: Some("甲路".into()),
             target_id: None,
+            from_level: None,
+            to_level: None,
+            room: false,
             landmark: None,
             leads_to_arrival: false,
             following_actions: vec![],

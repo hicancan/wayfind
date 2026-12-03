@@ -11,6 +11,7 @@ use crate::{
 pub struct Navigator {
     route: Route,
     progress: f64,
+    level: i32,
     last_timestamp: Option<f64>,
     off_since: Option<f64>,
     off_count: u8,
@@ -26,10 +27,12 @@ impl Navigator {
 
     pub fn new(route: Route) -> Result<Self> {
         validate_route(&route)?;
+        let level = route.path[0].level;
         Ok(Self {
             announced: vec![0; route.maneuvers.len()],
             route,
             progress: 0.0,
+            level,
             last_timestamp: None,
             off_since: None,
             off_count: 0,
@@ -42,6 +45,7 @@ impl Navigator {
         &mut self,
         lon: f64,
         lat: f64,
+        level: i32,
         accuracy_m: f64,
         heading_deg: Option<f64>,
         timestamp_ms: f64,
@@ -81,44 +85,82 @@ impl Navigator {
             self.route.geometry[0],
             f64::INFINITY,
         );
-        for index in 0..self.route.geometry.len().saturating_sub(1) {
-            let (a, b) = (
-                self.route.geometry_offsets_m[index],
-                self.route.geometry_offsets_m[index + 1],
-            );
-            if b < low || a > high {
+        for segment in &self.route.segments {
+            if segment.from_level != segment.to_level {
+                // Shape vertices describe the transfer, not intermediate
+                // floors. Only the two actual landings can match a fix.
+                for index in [segment.geometry_start, segment.geometry_end] {
+                    let candidate = &self.route.path[index];
+                    let offset = self.route.geometry_offsets_m[index];
+                    if candidate.level == level && (low..=high).contains(&offset) {
+                        let distance = geo::haversine(position, candidate.position);
+                        let score = distance + (offset - self.progress).abs() * 0.015;
+                        if score < best.0 {
+                            best = (score, offset, candidate.position, distance);
+                        }
+                    }
+                }
                 continue;
             }
-            let from = a.max(low);
-            let to = b.min(high);
-            let pa = geo::point_at(&self.route.geometry, &self.route.geometry_offsets_m, from);
-            let pb = geo::point_at(&self.route.geometry, &self.route.geometry_offsets_m, to);
-            let (point, fraction, distance) = geo::project(position, pa, pb);
-            let offset = from + (to - from) * fraction;
-            let heading_cost = heading_deg.map_or(0.0, |heading| {
-                if geo::haversine(pa, pb) < 1.0 {
-                    0.0
-                } else {
-                    geo::angle(heading, geo::bearing(pa, pb)).abs() / 180.0 * 6.0
+            if segment.from_level != level {
+                continue;
+            }
+            for index in segment.geometry_start..segment.geometry_end {
+                let (start, end) = (&self.route.path[index], &self.route.path[index + 1]);
+                let (a, b) = (
+                    self.route.geometry_offsets_m[index],
+                    self.route.geometry_offsets_m[index + 1],
+                );
+                if b < low || a > high {
+                    continue;
                 }
-            });
-            // Prefer the earlier branch at crossings. Keep heading influence
-            // small enough that a noisy compass cannot pull a match far away.
-            let score = distance + heading_cost + (offset - self.progress).abs() * 0.015;
-            if score < best.0 {
-                best = (score, offset, point, distance);
+                let from = a.max(low);
+                let to = b.min(high);
+                let at = |offset| {
+                    let t = if b > a { (offset - a) / (b - a) } else { 0.0 };
+                    geo::interpolate(start.position, end.position, t)
+                };
+                let pa = at(from);
+                let pb = at(to);
+                let (point, fraction, distance) = geo::project(position, pa, pb);
+                let offset = from + (to - from) * fraction;
+                let heading_cost = heading_deg.map_or(0.0, |heading| {
+                    if geo::haversine(pa, pb) < 1.0 {
+                        0.0
+                    } else {
+                        geo::angle(heading, geo::bearing(pa, pb)).abs() / 180.0 * 6.0
+                    }
+                });
+                // Prefer the earlier branch at crossings. Keep heading influence
+                // small enough that a noisy compass cannot pull a match far away.
+                let score = distance + heading_cost + (offset - self.progress).abs() * 0.015;
+                if score < best.0 {
+                    best = (score, offset, point, distance);
+                }
             }
         }
+        let threshold = 20.0_f64.max(2.0 * accuracy_m);
+        let has_match =
+            best.0.is_finite() || (self.route.path.len() == 1 && self.route.path[0].level == level);
         if !best.0.is_finite() {
             let point = geo::point_at(
                 &self.route.geometry,
                 &self.route.geometry_offsets_m,
                 self.progress,
             );
-            best = (0.0, self.progress, point, geo::haversine(position, point));
+            let distance = geo::haversine(position, point);
+            best = (
+                0.0,
+                self.progress,
+                point,
+                if has_match {
+                    distance
+                } else {
+                    distance.max(threshold + 1.0)
+                },
+            );
         }
-        let threshold = 20.0_f64.max(2.0 * accuracy_m);
-        let outside = best.3 > threshold;
+        let outside = !has_match || best.3 > threshold;
         if outside {
             self.off_count = self.off_count.saturating_add(1);
             self.off_since.get_or_insert(timestamp_ms);
@@ -126,6 +168,7 @@ impl Navigator {
             self.off_count = 0;
             self.off_since = None;
             self.progress = self.progress.max(best.1);
+            self.level = level;
         }
         let mut off_route = outside
             && (self.off_count >= 3
@@ -133,10 +176,16 @@ impl Navigator {
                     .off_since
                     .is_some_and(|start| timestamp_ms - start >= 8000.0));
         self.last_timestamp = Some(timestamp_ms);
-        let destination = self.route.geometry[self.route.geometry.len() - 1];
-        if geo::haversine(position, destination) <= 15.0 {
+        let destination = &self.route.path[self.route.path.len() - 1];
+        let (end_position, end_level) = (destination.position, destination.level);
+        let indoor_arrival = end_level != 0;
+        if end_level == level
+            && (!indoor_arrival || self.route.distance_m - self.progress <= 12.0)
+            && geo::haversine(position, end_position) <= if indoor_arrival { 4.0 } else { 15.0 }
+        {
             self.arrived = true;
             self.progress = self.route.distance_m;
+            self.level = level;
         }
         if self.arrived {
             off_route = false;
@@ -171,6 +220,12 @@ impl Navigator {
                     (start + segment.distance_m - self.progress).clamp(0.0, segment.distance_m);
                 if segment.distance_m > 0.0 {
                     segment.duration_s * remaining / segment.distance_m
+                } else if start > self.progress
+                    || (start == self.progress
+                        && segment.from_level != segment.to_level
+                        && segment.from_level == self.level)
+                {
+                    segment.duration_s
                 } else {
                     0.0
                 }
@@ -181,7 +236,9 @@ impl Navigator {
             distance_remaining_m: (self.route.distance_m - self.progress).max(0.0),
             eta_s,
             matched_position: if self.arrived {
-                destination
+                end_position
+            } else if !outside && best.1 + 1e-6 >= self.progress {
+                best.2
             } else {
                 geo::point_at(
                     &self.route.geometry,
@@ -189,6 +246,7 @@ impl Navigator {
                     self.progress,
                 )
             },
+            matched_level: self.level,
             matched_distance_m: best.3,
             current,
             next,
@@ -202,6 +260,7 @@ impl Navigator {
         &mut self,
         lon: f64,
         lat: f64,
+        level: i32,
         accuracy_m: f64,
         heading_deg: Option<f64>,
         timestamp_ms: f64,
@@ -209,6 +268,7 @@ impl Navigator {
         Ok(serde_json::to_string(&self.update(
             lon,
             lat,
+            level,
             accuracy_m,
             heading_deg,
             timestamp_ms,
@@ -229,19 +289,30 @@ impl Navigator {
             }
             return prompts;
         }
-        if off_route
-            || self
-                .last_prompt_progress
-                .is_some_and(|last| self.progress - last < 10.0)
-        {
+        if off_route {
             return prompts;
         }
         if self.announced[0] == 0 {
             if self.progress < 20.0 {
+                let mut text = self.route.maneuvers[0].instruction.clone();
+                let first = &self.route.maneuvers[1];
+                if first.offset_m <= 1e-6
+                    && first.from_level == Some(self.level)
+                    && matches!(
+                        first.kind,
+                        crate::ManeuverType::Door
+                            | crate::ManeuverType::Stairs
+                            | crate::ManeuverType::Lift
+                    )
+                {
+                    text.push_str("，");
+                    text.push_str(&first.instruction);
+                    self.announced[1] = 7;
+                }
                 prompts.push(VoicePrompt {
                     maneuver_index: 0,
                     stage: PromptStage::Depart,
-                    text: self.route.maneuvers[0].instruction.clone(),
+                    text,
                 });
                 self.announced[0] = 7;
                 self.last_prompt_progress = Some(self.progress);
@@ -262,6 +333,16 @@ impl Navigator {
         for index in 1..=last {
             let maneuver = &self.route.maneuvers[index];
             let distance = maneuver.offset_m - self.progress;
+            if maneuver.from_level.is_some_and(|floor| floor != self.level) {
+                continue;
+            }
+            if maneuver.from_level.is_none()
+                && self
+                    .last_prompt_progress
+                    .is_some_and(|last| self.progress - last < 10.0)
+            {
+                continue;
+            }
             if distance < -now {
                 self.announced[index] = 7;
                 continue;
@@ -299,14 +380,18 @@ fn validate_route(route: &Route) -> Result<()> {
     let metric = |x: f64| x.is_finite() && x >= 0.0;
     if route.geometry.is_empty()
         || route.geometry.len() != route.geometry_offsets_m.len()
+        || route.path.len() != route.geometry.len()
         || !metric(route.distance_m)
         || !metric(route.duration_s)
         || route.maneuvers.len() < 2
     {
         return Err(invalid());
     }
-    for p in &route.geometry {
+    for (p, sample) in route.geometry.iter().zip(&route.path) {
         geo::validate_position(*p)?;
+        if sample.position != *p || !sample.height_m.is_finite() {
+            return Err(invalid());
+        }
     }
     let offsets = &route.geometry_offsets_m;
     if offsets.iter().any(|x| !metric(*x))
@@ -322,6 +407,8 @@ fn validate_route(route: &Route) -> Result<()> {
         if s.geometry_start != end
             || s.geometry_end <= end
             || s.geometry_end >= route.geometry.len()
+            || route.path[s.geometry_start].level != s.from_level
+            || route.path[s.geometry_end].level != s.to_level
             || !metric(s.distance_m)
             || !metric(s.duration_s)
             || (offsets[s.geometry_end] - offsets[s.geometry_start] - s.distance_m).abs() > 1e-5

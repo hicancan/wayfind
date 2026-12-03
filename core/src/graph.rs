@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rstar::{RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
 
-use crate::{geo, Error, Mode, Position, Result, Snap};
+use crate::{geo, EdgeKind, Error, Mode, Position, Result, RoutePoint, Snap};
 
 pub(crate) const WALK: u32 = 1;
 pub(crate) const BIKE: u32 = 2;
@@ -35,15 +35,15 @@ mod tests {
         let mut d = data(&[(0.0, 0.0), (100.0, 100.0)], &[(0, 1, 200.0, 3, 0)]);
         d.shapes[0] = vec![p(100.0, 0.0)];
         let g = Graph::from_data(d).unwrap();
-        let s = g.snap(p(103.0, 50.0), Mode::Walk, false, 5.0).unwrap();
+        let s = g.snap(p(103.0, 50.0), 0, Mode::Walk, false, 5.0).unwrap();
         close(s.distance_m, 3.0, 0.01);
         close(s.offset_m, 150.0, 0.01);
         close(geo::haversine(s.position, p(100.0, 50.0)), 0.0, 0.01);
         assert!(matches!(
-            g.snap(p(103.0, 50.0), Mode::Walk, false, 2.0),
+            g.snap(p(103.0, 50.0), 0, Mode::Walk, false, 2.0),
             Err(Error::Snap)
         ));
-        let s = g.snap(p(-10.0, 0.0), Mode::Walk, false, 11.0).unwrap();
+        let s = g.snap(p(-10.0, 0.0), 0, Mode::Walk, false, 11.0).unwrap();
         close(s.offset_m, 0.0, 0.01);
     }
 
@@ -54,19 +54,25 @@ mod tests {
             &[(0, 1, 100.0, 7, -1), (2, 3, 100.0, 3, -1)],
         );
         assert_eq!(
-            g.snap(p(50.0, 1.0), Mode::Walk, false, 20.0).unwrap().edge,
+            g.snap(p(50.0, 1.0), 0, Mode::Walk, false, 20.0)
+                .unwrap()
+                .edge,
             0
         );
         assert_eq!(
-            g.snap(p(50.0, 1.0), Mode::Walk, true, 20.0).unwrap().edge,
+            g.snap(p(50.0, 1.0), 0, Mode::Walk, true, 20.0)
+                .unwrap()
+                .edge,
             1
         );
         assert_eq!(
-            g.snap(p(50.0, 1.0), Mode::Bike, false, 20.0).unwrap().edge,
+            g.snap(p(50.0, 1.0), 0, Mode::Bike, false, 20.0)
+                .unwrap()
+                .edge,
             1
         );
-        assert!(g.snap(p(0.0, 0.0), Mode::Walk, false, f64::NAN).is_err());
-        assert!(g.snap([181.0, 0.0], Mode::Walk, false, 100.0).is_err());
+        assert!(g.snap(p(0.0, 0.0), 0, Mode::Walk, false, f64::NAN).is_err());
+        assert!(g.snap([181.0, 0.0], 0, Mode::Walk, false, 100.0).is_err());
     }
 
     #[test]
@@ -76,10 +82,13 @@ mod tests {
             ([20.0, 89.9], [20.01, 89.9], [20.005, 89.90001]),
         ] {
             let mut d = data(&[(0.0, 0.0), (1.0, 0.0)], &[(0, 1, 200.0, 3, -1)]);
-            d.nodes = vec![a, b];
+            d.nodes = [a, b]
+                .into_iter()
+                .map(|[lon, lat]| GraphNode(lon, lat, 0, 0.0, None))
+                .collect();
             let s = Graph::from_data(d)
                 .unwrap()
-                .snap(point, Mode::Walk, false, 3.0)
+                .snap(point, 0, Mode::Walk, false, 3.0)
                 .unwrap();
             close(s.fraction, 0.5, 0.001);
             assert!(s.distance_m < 2.0);
@@ -93,9 +102,9 @@ mod tests {
         value["future"] = serde_json::json!({"anything":true});
         assert!(Graph::from_json(&value.to_string()).is_ok());
         let edits: Vec<fn(&mut GraphData)> = vec![
-            |d| d.format = "wayfind-graph/2".into(),
+            |d| d.format = "wayfind-graph/1".into(),
             |d| d.shapes.clear(),
-            |d| d.nodes[0] = [0.0, 91.0],
+            |d| d.nodes[0].1 = 91.0,
             |d| d.edges[0].2 = -1.0,
             |d| d.edges[0].2 = f64::NAN,
             |d| d.edges[0].1 = 999,
@@ -158,14 +167,41 @@ mod tests {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GraphData {
     pub format: String,
-    pub nodes: Vec<Position>,
-    pub edges: Vec<(usize, usize, f64, u32, i64)>,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<(usize, usize, f64, u32, i64, EdgeKind)>,
     pub shapes: Vec<Vec<Position>>,
     pub names: Vec<String>,
     pub flags: Flags,
     pub targets: BTreeMap<String, Vec<usize>>,
     #[serde(default)]
+    pub room_targets: BTreeSet<String>,
+    #[serde(default)]
     pub landmarks: Vec<Landmark>,
+}
+
+/// `[longitude, latitude, level, height_m, building?]`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GraphNode(
+    pub f64,
+    pub f64,
+    pub i32,
+    pub f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub Option<String>,
+);
+
+impl GraphNode {
+    fn position(&self) -> Position {
+        [self.0, self.1]
+    }
+
+    pub fn route_point(&self) -> RoutePoint {
+        RoutePoint {
+            position: self.position(),
+            level: self.2,
+            height_m: self.3,
+            building: self.4.clone(),
+        }
+    }
 }
 
 /// A visible feature supplied by the graph's caller.
@@ -180,6 +216,9 @@ pub(crate) struct Edge {
     pub b: usize,
     pub metres: f64,
     pub flags: u32,
+    pub kind: EdgeKind,
+    pub levels: [i32; 2],
+    pub elevations: [f64; 2],
     pub name: Option<String>,
     pub points: Vec<Position>,
     pub offsets: Vec<f64>,
@@ -192,16 +231,50 @@ impl Edge {
             Mode::Bike => BIKE,
         };
         self.flags & permission != 0
-            && (self.flags & STEPS == 0 || (mode == Mode::Walk && !avoid_steps))
+            && match self.kind {
+                EdgeKind::Stairs => mode == Mode::Walk && !avoid_steps,
+                EdgeKind::Lift => mode == Mode::Walk,
+                _ => true,
+            }
     }
 
-    pub fn speed(&self, mode: Mode) -> f64 {
-        if self.flags & STEPS != 0 {
-            0.6
-        } else if self.flags & CONNECTOR != 0 || mode == Mode::Walk {
-            1.25
-        } else {
-            4.2
+    pub fn reaches_another_level(&self) -> bool {
+        self.levels[0] != self.levels[1]
+    }
+
+    pub fn discrete(&self) -> bool {
+        self.reaches_another_level() || matches!(self.kind, EdgeKind::Door | EdgeKind::Lift)
+    }
+
+    pub fn seconds(&self, mode: Mode, from: f64, to: f64) -> f64 {
+        let fraction = (to - from).abs();
+        if fraction < 1e-12 {
+            return 0.0;
+        }
+        let rise = self.elevations[1] - self.elevations[0];
+        let physical = self.metres.max(rise.abs()) * fraction;
+        match self.kind {
+            EdgeKind::Door => 1.0 + self.metres * fraction / 1.25,
+            EdgeKind::Lift => 25.0 + physical / 1.2,
+            EdgeKind::Stairs => {
+                let signed = rise * (to - from);
+                let speed = if signed > 1e-6 {
+                    0.55
+                } else if signed < -1e-6 {
+                    0.75
+                } else {
+                    0.6
+                };
+                physical / speed
+            }
+            EdgeKind::Path => {
+                self.metres * fraction
+                    / if self.flags & CONNECTOR != 0 || mode == Mode::Walk {
+                        1.25
+                    } else {
+                        4.2
+                    }
+            }
         }
     }
 
@@ -217,16 +290,16 @@ impl Edge {
         self.offsets.last().copied().unwrap_or(0.0)
     }
 
-    pub fn slice(&self, from: f64, to: f64) -> Vec<Position> {
+    pub fn slice(&self, from: f64, to: f64) -> Vec<(Position, f64)> {
         let (low, high) = (from.min(to), from.max(to));
-        let mut points = vec![self.point(low)];
+        let mut points = vec![(self.point(low), low)];
         let length = self.geometric_length();
         for (p, offset) in self.points.iter().zip(&self.offsets) {
             if *offset > low * length + 1e-7 && *offset < high * length - 1e-7 {
-                points.push(*p);
+                points.push((*p, offset / length));
             }
         }
-        points.push(self.point(high));
+        points.push((self.point(high), high));
         if from > to {
             points.reverse();
         }
@@ -249,9 +322,11 @@ impl RTreeObject for IndexedSegment {
 
 pub struct Graph {
     pub(crate) nodes: Vec<Position>,
+    pub(crate) node_data: Vec<GraphNode>,
     pub(crate) edges: Vec<Edge>,
     pub(crate) adjacency: Vec<Vec<(usize, usize)>>,
     pub(crate) targets: BTreeMap<String, Vec<usize>>,
+    pub(crate) room_targets: BTreeSet<String>,
     pub(crate) landmarks: Vec<Landmark>,
     index: RTree<IndexedSegment>,
     /// Declared lengths may be rounded or shorter than geodesic distances.
@@ -264,8 +339,8 @@ impl Graph {
     }
 
     pub fn from_data(data: GraphData) -> Result<Self> {
-        if data.format != "wayfind-graph/1" {
-            return Err(Error::Invalid("unsupported graph format".into()));
+        if data.format != "wayfind-graph/2" {
+            return Err(Error::Invalid("expected wayfind-graph/2".into()));
         }
         if (
             data.flags.walk,
@@ -283,7 +358,15 @@ impl Graph {
             return Err(Error::Invalid("one shape is required per edge".into()));
         }
         for p in &data.nodes {
-            geo::validate_position(*p)?;
+            geo::validate_position(p.position())?;
+            if !p.3.is_finite()
+                || p.3.abs() > 1_000_000.0
+                || p.4
+                    .as_ref()
+                    .is_some_and(|id| id.trim().is_empty() || p.2 == 0)
+            {
+                return Err(Error::Invalid("invalid node elevation or building".into()));
+            }
         }
         for landmark in &data.landmarks {
             geo::validate_position(landmark.at)?;
@@ -298,17 +381,54 @@ impl Graph {
                 ));
             }
         }
+        for room in &data.room_targets {
+            if !data
+                .targets
+                .get(room)
+                .is_some_and(|nodes| nodes.iter().all(|&n| data.nodes[n].2 != 0))
+            {
+                return Err(Error::Invalid(
+                    "room targets must refer to indoor target nodes".into(),
+                ));
+            }
+        }
         let mut edges = Vec::with_capacity(data.edges.len());
         let mut adjacency = vec![Vec::new(); data.nodes.len()];
         let mut segments = Vec::new();
         let mut heuristic_scale: f64 = 1.0;
-        for (id, ((a, b, metres, flags, name), shape)) in
+        for (id, ((a, b, metres, flags, name, kind), shape)) in
             data.edges.into_iter().zip(data.shapes).enumerate()
         {
-            if a >= data.nodes.len() || b >= data.nodes.len() || !metres.is_finite() || metres < 0.0
+            if a >= data.nodes.len()
+                || b >= data.nodes.len()
+                || a == b
+                || !metres.is_finite()
+                || metres < 0.0
             {
                 return Err(Error::Invalid(format!(
                     "invalid endpoints or length on edge {id}"
+                )));
+            }
+            let [start, end] = [&data.nodes[a], &data.nodes[b]];
+            let changes_level = start.2 != end.2;
+            let threshold = (start.2 == 0 || end.2 == 0) && (start.3 - end.3).abs() <= 0.30 + 1e-8;
+            let legal = match kind {
+                EdgeKind::Path => !changes_level,
+                EdgeKind::Door => !changes_level || threshold,
+                EdgeKind::Stairs => {
+                    !changes_level || (metres > 0.0 && (start.3 - end.3).abs() > 0.01)
+                }
+                EdgeKind::Lift => {
+                    metres > 0.0
+                        && changes_level
+                        && start.2 != 0
+                        && end.2 != 0
+                        && (start.3 - end.3).abs() > 0.01
+                }
+            };
+            if !legal || (flags & STEPS != 0 && kind != EdgeKind::Stairs) {
+                return Err(Error::Invalid(format!(
+                    "invalid level transition or type on edge {id}"
                 )));
             }
             let name = if name == -1 {
@@ -324,12 +444,12 @@ impl Graph {
                         .clone(),
                 )
             };
-            let mut points = vec![data.nodes[a]];
+            let mut points = vec![start.position()];
             for p in shape {
                 geo::validate_position(p)?;
                 points.push(p);
             }
-            points.push(data.nodes[b]);
+            points.push(end.position());
             let offsets = geo::cumulative(&points);
             for (segment, pair) in points.windows(2).enumerate() {
                 let length = geo::haversine(pair[0], pair[1]);
@@ -348,7 +468,7 @@ impl Graph {
                     ),
                 });
             }
-            let direct = geo::haversine(data.nodes[a], data.nodes[b]);
+            let direct = geo::haversine(start.position(), end.position());
             if direct > 0.0 {
                 heuristic_scale = heuristic_scale.min(metres / direct);
             }
@@ -359,16 +479,21 @@ impl Graph {
                 b,
                 metres,
                 flags,
+                kind,
+                levels: [start.2, end.2],
+                elevations: [start.3, end.3],
                 name,
                 points,
                 offsets,
             });
         }
         Ok(Self {
-            nodes: data.nodes,
+            nodes: data.nodes.iter().map(GraphNode::position).collect(),
+            node_data: data.nodes,
             edges,
             adjacency,
             targets: data.targets,
+            room_targets: data.room_targets,
             landmarks: data.landmarks,
             index: RTree::bulk_load(segments),
             heuristic_scale,
@@ -388,6 +513,7 @@ impl Graph {
     pub fn snap(
         &self,
         position: Position,
+        level: i32,
         mode: Mode,
         avoid_steps: bool,
         max_distance_m: f64,
@@ -404,7 +530,7 @@ impl Graph {
         let mut best: Option<Snap> = None;
         for item in self.index.locate_in_envelope_intersecting(&envelope) {
             let edge = &self.edges[item.edge];
-            if !edge.usable(mode, avoid_steps) {
+            if edge.levels != [level, level] || !edge.usable(mode, avoid_steps) {
                 continue;
             }
             let (point, t, distance) = geo::project(
@@ -430,6 +556,8 @@ impl Graph {
             };
             best = Some(Snap {
                 position: point,
+                level,
+                height_m: edge.elevations[0] * (1.0 - fraction) + edge.elevations[1] * fraction,
                 edge: item.edge,
                 offset_m: fraction * edge.metres,
                 fraction,

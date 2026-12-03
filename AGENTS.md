@@ -4,7 +4,7 @@
   code, fixtures, tests or documentation. Graph data is supplied by callers.
 - Routing, snapping, geometry, maneuvers, instructions and navigation semantics
   live only in `core`. WASM, UniFFI and TypeScript are thin protocol adapters.
-- Accept only `wayfind-graph/1`; ignore unknown top-level fields. Validate inputs
+- Accept only `wayfind-graph/2`; ignore unknown top-level fields. Validate inputs
   and return errors across bindings. Never panic or unwrap on user input paths.
 - Use PowerShell 7 on Windows. Keep generated WASM, Android libraries, Kotlin,
   JS output and Cargo build artifacts out of Git. Commit lockfiles.

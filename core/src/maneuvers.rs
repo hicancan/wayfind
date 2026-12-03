@@ -1,6 +1,6 @@
 use crate::{
-    geo, graph::CONNECTOR, instructions, Endpoint, Graph, LandmarkRelation, Maneuver,
-    ManeuverAction, ManeuverLandmark, ManeuverType, Modifier, Route, RouteRequest,
+    geo, graph::CONNECTOR, instructions, EdgeKind, Endpoint, Graph, LandmarkRelation, Maneuver,
+    ManeuverAction, ManeuverLandmark, ManeuverType, Modifier, Route, RouteRequest, RouteSegment,
 };
 
 pub(crate) fn classify(degrees: f64) -> Modifier {
@@ -59,6 +59,9 @@ pub(crate) fn generate(graph: &Graph, route: &Route, request: &RouteRequest) -> 
             distance_to_next_m: 0.0,
             way_name: name,
             target_id: None,
+            from_level: None,
+            to_level: None,
+            room: false,
             landmark: None,
             leads_to_arrival: false,
             following_actions: Vec::new(),
@@ -68,26 +71,74 @@ pub(crate) fn generate(graph: &Graph, route: &Route, request: &RouteRequest) -> 
     let first_name = route.segments.first().and_then(|s| s.name.clone());
     let mut result = vec![make(ManeuverType::Depart, Modifier::Ahead, 0, first_name)];
     let mut minor_joins = Vec::new();
-    if route.segments.first().is_some_and(|s| s.steps) {
-        result.push(make(
-            ManeuverType::Stairs,
+    let entry = |segment: &RouteSegment| {
+        let kind = match segment.kind {
+            EdgeKind::Door => ManeuverType::Door,
+            EdgeKind::Stairs => ManeuverType::Stairs,
+            EdgeKind::Lift => ManeuverType::Lift,
+            EdgeKind::Path => return None,
+        };
+        let mut m = make(
+            kind,
             Modifier::Ahead,
-            0,
-            route.segments[0].name.clone(),
-        ));
+            segment.geometry_start,
+            segment.name.clone(),
+        );
+        if segment.kind != EdgeKind::Stairs || segment.from_level != segment.to_level {
+            m.from_level = Some(segment.from_level);
+            m.to_level = Some(segment.to_level);
+        }
+        Some(m)
+    };
+    if let Some(m) = route.segments.first().and_then(entry) {
+        // A direct transfer provides no horizontal departure bearing.
+        result[0].from_level = m.from_level;
+        result.push(m);
     }
     for pair in route.segments.windows(2) {
         let (incoming, outgoing) = (&pair[0], &pair[1]);
         let index = outgoing.geometry_start;
         let (before, after) = bearings(index);
         let modifier = classify(geo::angle(before, after));
-        if outgoing.steps && !incoming.steps {
-            result.push(make(
-                ManeuverType::Stairs,
-                Modifier::Ahead,
-                index,
-                outgoing.name.clone(),
-            ));
+        let leaving = match incoming.kind {
+            EdgeKind::Lift if outgoing.kind != EdgeKind::Lift => Some(ManeuverType::ExitLift),
+            EdgeKind::Stairs
+                if incoming.from_level != incoming.to_level
+                    && outgoing.kind != EdgeKind::Stairs =>
+            {
+                Some(ManeuverType::ExitStairs)
+            }
+            _ => None,
+        };
+        if let Some(kind) = leaving {
+            // A vertical or coincident transfer does not tell us which way the
+            // rider faces. Give an absolute outgoing heading in that case.
+            let turn = if geo::haversine(
+                route.geometry[incoming.geometry_start],
+                route.geometry[index],
+            ) < 0.1
+            {
+                Modifier::Ahead
+            } else {
+                modifier
+            };
+            let mut m = make(kind, turn, index, outgoing.name.clone());
+            m.from_level = Some(incoming.to_level);
+            m.to_level = Some(incoming.to_level);
+            result.push(m);
+        }
+        if outgoing.kind != EdgeKind::Path {
+            if outgoing.kind != EdgeKind::Stairs
+                || !incoming.steps
+                || outgoing.from_level != outgoing.to_level
+            {
+                if let Some(m) = entry(outgoing) {
+                    result.push(m);
+                }
+            }
+            continue;
+        }
+        if leaving.is_some() || incoming.kind == EdgeKind::Door {
             continue;
         }
         // True-position connectors have no network decision to announce.
@@ -105,9 +156,10 @@ pub(crate) fn generate(graph: &Graph, route: &Route, request: &RouteRequest) -> 
         };
         let node = incoming.edge.and_then(|id| {
             let edge = &graph.edges[id];
-            [edge.a, edge.b]
-                .into_iter()
-                .find(|n| geo::haversine(graph.nodes[*n], route.geometry[index]) < 0.05)
+            [edge.a, edge.b].into_iter().find(|n| {
+                graph.node_data[*n].2 == route.path[index].level
+                    && geo::haversine(graph.nodes[*n], route.geometry[index]) < 0.05
+            })
         });
         let only_joins = incoming.edge.is_some_and(short_join)
             || outgoing.edge.is_some_and(short_join)
@@ -128,9 +180,13 @@ pub(crate) fn generate(graph: &Graph, route: &Route, request: &RouteRequest) -> 
         let ambiguous = incoming.edge.is_some_and(|id| {
             let edge = &graph.edges[id];
             let p = route.geometry[index];
-            let node = if geo::haversine(p, graph.nodes[edge.a]) < 0.05 {
+            let node = if graph.node_data[edge.a].2 == route.path[index].level
+                && geo::haversine(p, graph.nodes[edge.a]) < 0.05
+            {
                 Some(edge.a)
-            } else if geo::haversine(p, graph.nodes[edge.b]) < 0.05 {
+            } else if graph.node_data[edge.b].2 == route.path[index].level
+                && geo::haversine(p, graph.nodes[edge.b]) < 0.05
+            {
                 Some(edge.b)
             } else {
                 None
@@ -143,7 +199,9 @@ pub(crate) fn generate(graph: &Graph, route: &Route, request: &RouteRequest) -> 
                             return false;
                         }
                         let edge = &graph.edges[*candidate];
-                        if !edge.usable(request.mode, request.avoid_steps) {
+                        if edge.reaches_another_level()
+                            || !edge.usable(request.mode, request.avoid_steps)
+                        {
                             return false;
                         }
                         let fraction = if edge.a == node { 0.0 } else { 1.0 };
@@ -205,6 +263,7 @@ pub(crate) fn generate(graph: &Graph, route: &Route, request: &RouteRequest) -> 
     if let Endpoint::Target { id } = &request.destination {
         if let Some(last) = result.last_mut() {
             last.target_id = Some(id.clone());
+            last.room = graph.room_targets.contains(id);
         }
     }
     for index in 0..result.len() {
@@ -214,12 +273,20 @@ pub(crate) fn generate(graph: &Graph, route: &Route, request: &RouteRequest) -> 
         result[index].leads_to_arrival = result
             .get(index + 1)
             .is_some_and(|m| m.kind == ManeuverType::Arrive);
-        if result[index].kind == ManeuverType::Turn {
+        if result[index].kind == ManeuverType::Turn && outdoor_at(route, result[index].offset_m) {
             result[index].landmark = landmark(graph, &result[index], None);
         }
         result[index].instruction = instructions::chinese(&result[index], route.mode);
     }
     result
+}
+
+fn outdoor_at(route: &Route, offset: f64) -> bool {
+    let vertex = route
+        .geometry_offsets_m
+        .partition_point(|sample| *sample <= offset + 1e-6)
+        .saturating_sub(1);
+    route.path[vertex].level == 0
 }
 
 fn landmark(graph: &Graph, maneuver: &Maneuver, exclude: Option<&str>) -> Option<ManeuverLandmark> {
@@ -307,6 +374,7 @@ fn simplify(result: &mut Vec<Maneuver>, route: &Route, minor_joins: &[f64], grap
     result.retain(|m| {
         !minor_joins.contains(&m.offset_m)
             || collapsed_jogs.contains(&m.offset_m)
+            || m.from_level.is_some()
             || matches!(
                 m.kind,
                 ManeuverType::Depart | ManeuverType::Arrive | ManeuverType::Stairs
@@ -317,14 +385,19 @@ fn simplify(result: &mut Vec<Maneuver>, route: &Route, minor_joins: &[f64], grap
     let mut spaced: Vec<Maneuver> = Vec::with_capacity(result.len());
     for maneuver in result.drain(..) {
         if let Some(previous) = spaced.last_mut() {
-            if maneuver.kind != ManeuverType::Arrive && maneuver.offset_m - previous.offset_m < 10.0
+            if maneuver.kind != ManeuverType::Arrive
+                && maneuver.from_level.is_none()
+                && previous.from_level.is_none()
+                && maneuver.offset_m - previous.offset_m < 10.0
             {
                 previous.following_actions.push(ManeuverAction {
                     kind: maneuver.kind,
                     modifier: maneuver.modifier,
                     offset_m: maneuver.offset_m,
                     way_name: maneuver.way_name.clone(),
-                    landmark: if maneuver.kind == ManeuverType::Turn {
+                    landmark: if maneuver.kind == ManeuverType::Turn
+                        && outdoor_at(route, maneuver.offset_m)
+                    {
                         landmark(
                             graph,
                             &maneuver,
