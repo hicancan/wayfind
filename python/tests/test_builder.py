@@ -4,7 +4,9 @@ import unittest
 from shapely.geometry import LineString, Point, box, mapping
 from shapely.ops import transform
 
-from wayfind_graph import build_outdoor, pedestrian_crossing, with_indoor
+from wayfind_graph import IndoorPolicy, build_outdoor, pedestrian_crossing, with_indoor
+from wayfind_graph.corridors import simplify_corridors
+from wayfind_graph.indoor import Draft, Floor
 
 
 def project(x, y):
@@ -125,6 +127,60 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(len(room['doors']), 1)
         self.assertEqual(room['doors'][0]['confidence'], 'inferred')
         self.assertEqual(graph['targets']['unmeasured'], [room['doors'][0]['node']])
+
+    def test_corridor_chains_shorten_only_when_the_entire_line_clears_walls(self):
+        for obstacle in (False, True):
+            with self.subTest(obstacle=obstacle):
+                draft = Draft(outdoors(), project, unproject, None)
+                surface = box(0, 0, 11, 7)
+                if obstacle:
+                    surface = surface.difference(box(4.95, 0, 5.05, 3.055))
+                floor = Floor(draft, 'building', 1, 0., surface)
+                a, turn, b, door = [floor.node(Point(p)) for p in [(1, 3), (5, 3.13), (10, 3), (10.2, 3)]]
+                prefix = len(draft.graph['edges'])
+                draft.connect(a, turn)
+                draft.connect(turn, b)
+                draft.connect(b, door, 'door')
+                threshold = draft.graph['edges'][-1][:]
+                live = set(range(len(draft.graph['nodes'])))
+                receipt = simplify_corridors(draft, {('building', 1): floor}, live, prefix, .20, .03)
+                self.assertEqual(receipt['nodes_removed'], 1)
+                self.assertEqual(receipt['shape_vertices_removed'], int(not obstacle))
+                self.assertEqual(draft.graph['edges'][prefix][:2], [a, b])
+                self.assertEqual(draft.graph['edges'][-1], threshold)
+                self.assertEqual(draft.graph['shapes'][prefix], [xy(5, 3.13)] if obstacle else [])
+                self.assertNotIn(turn, live)
+
+    def test_corridor_compaction_keeps_cycles_and_all_access_geometry(self):
+        out = outdoors()
+        draft = Draft(out, project, unproject, None)
+        floor = Floor(draft, 'building', 1, 0., box(0, 0, 12, 6))
+        a, b, c, stop = [floor.node(Point(p)) for p in [(1, 1), (4, 1), (4, 4), (1, 0)]]
+        draft.connect(a, b)
+        draft.connect(b, c)
+        draft.connect(c, a)
+        draft.connect(stop, a)
+        draft.graph['targets']['stop'] = [stop]
+        live = set(range(len(draft.graph['nodes'])))
+        before = deepcopy(draft.graph)
+        receipt = simplify_corridors(draft, {('building', 1): floor}, live, len(out['edges']), 2., .03)
+        self.assertEqual(receipt['nodes_removed'], 0)
+        self.assertEqual(draft.graph, before)
+
+        at_grade = [{'building': 'building', 'level': 1, 'position': xy(0, 3),
+                     'outdoor_node': out['entrances']['door']}]
+        first, _ = with_indoor(out, levels(), at_grade, to_metric=project, from_metric=unproject)
+        second, _ = with_indoor(out, levels(), at_grade, to_metric=project, from_metric=unproject,
+                               policy=IndoorPolicy(corridor_simplify_m=.20, corridor_clearance_m=.24))
+        self.assertEqual(first['edges'][:len(out['edges'])], second['edges'][:len(out['edges'])])
+        physical = lambda g: [(g['nodes'][a], g['nodes'][b], metres, flags, kind, trace)
+                              for (a, b, metres, flags, _, kind), trace in zip(g['edges'], g['shapes'])
+                              if kind != 'path']
+        self.assertEqual(physical(first), physical(second))
+        self.assertEqual(first['room_targets'], second['room_targets'])
+        for room in first['room_targets']:
+            self.assertEqual([first['nodes'][i] for i in first['targets'][room]],
+                             [second['nodes'][i] for i in second['targets'][room]])
 
     def test_unproven_vertical_entrance_does_not_create_a_live_room(self):
         out = outdoors()

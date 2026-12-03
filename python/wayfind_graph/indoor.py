@@ -12,6 +12,7 @@ from shapely.geometry import LineString, Point, mapping, shape
 from shapely.ops import nearest_points, transform, unary_union
 from shapely.strtree import STRtree
 
+from .corridors import simplify_corridors
 from .outdoor import STEPS, WALK
 
 
@@ -37,6 +38,8 @@ class IndoorPolicy:
     entrance_tolerance_m: float = 1.5
     max_road_link_m: float = 35.0
     min_core_overlap: float = 0.5
+    corridor_simplify_m: float = 0.
+    corridor_clearance_m: float = 0.
 
 
 class Draft:
@@ -234,7 +237,9 @@ def with_indoor(outdoor, floors=(), entrances=(), *, to_metric, from_metric, out
 
     Shapes and positions are WGS84, transforms operate in metres, and all
     heights use the same walking-surface datum. A missing room door list
-    permits shared-wall inference; an explicit empty list forbids it.
+    permits shared-wall inference; an explicit empty list forbids it. A positive
+    corridor simplification tolerance compacts through-chains and only shortens
+    safe bends meeting the chosen wall clearance.
     """
     draft = Draft(outdoor, to_metric, from_metric, outdoor_height)
     floor_by_key = {}
@@ -375,6 +380,8 @@ def with_indoor(outdoor, floors=(), entrances=(), *, to_metric, from_metric, out
     # Keep all original outdoor nodes/edges, even in separate components.
     # An indoor component with no viable exit is QA evidence, never a live
     # snap target or a dead-end way to a room.
+    simplification = simplify_corridors(draft, floor_by_key, reachable, len(outdoor['edges']),
+                                        policy.corridor_simplify_m, policy.corridor_clearance_m)
     draft.graph, remap = published_graph(draft.graph, draft.original_nodes, reachable)
     for record in room_qa.values():
         for door in record['doors']:
@@ -397,7 +404,8 @@ def with_indoor(outdoor, floors=(), entrances=(), *, to_metric, from_metric, out
     stats.update(nodes=len(draft.graph['nodes']), edges=len(draft.graph['edges']),
                  indoor_nodes=len(draft.graph['nodes']) - draft.original_nodes,
                  indoor_rooms=len(draft.graph['room_targets']))
-    return draft.graph, {'floors': floor_qa, 'rooms': room_qa, 'entrances': entrance_qa, 'vertical': vertical}
+    return draft.graph, {'floors': floor_qa, 'rooms': room_qa, 'entrances': entrance_qa,
+                         'vertical': vertical, 'simplification': simplification}
 
 
 def published_graph(graph, original, reachable):
