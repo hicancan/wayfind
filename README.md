@@ -41,6 +41,13 @@ distinct nodes may share coordinates, including two landings above one another.
 }
 ```
 
+An optional top-level labels object maps stable target IDs to human-facing
+display names. For example, an ID of "hall/room-301" can have the label
+"三楼阅览室". Empty, missing, and unknown-ID labels do not alter routing.
+The unmodified ID remains in target_id; an authored name is returned separately
+as target_label. Directions and spoken prompts use the authored display name
+when present, including departure and arrival. Old v2 graphs do not need edits.
+
 A room target lists all usable door nodes in `targets`; the route chooses
 the best across all of them. The optional `room_targets` array marks target
 IDs for room-specific arrival text. Optional `landmarks` entries have a
@@ -60,7 +67,23 @@ up, 0.75 m/s down, and 0.6 m/s without measured rise. Lift edges cost a
 25-second wait plus travel at 1.2 m/s using at least the absolute rise.
 A lift edge represents one ride, so publish direct edges between served
 stops without taking more than one boarding wait per ride. Bike mode
-excludes stairs and lifts; `avoid_steps` also excludes stairs for walking.
+excludes stairs, lifts, and indoor edges; avoid_steps also excludes stairs
+for walking. An outdoor bike request to an indoor room returns one route
+with one outdoor mode change. It first prefers a reachable bike-permitted,
+non-public path endpoint at a usable building entrance. Otherwise it chooses
+a reachable exterior path up to 20 m of authored walking links from a relevant
+entrance and times both legs at their own speeds. It never asserts a marked
+bike rack from graph proximity. If no suitable transfer and walking route
+exist, it returns no route. An indoor departure requested as bike is a walk
+route, without assuming the traveller acquires a bike along the way.
+
+Mixed routes retain the requested starting mode and expose mode_change with
+geometry_index, offset_m, from, to, optional building and the walked distance
+to the used entrance, walk_to_entrance_m. They include a mode_change maneuver
+and mark the mode on each segment; navigation adds active_mode. Its instructions
+and floor checks follow the active leg. These fields are omitted from ordinary
+routes. Use a 0.4.1+ Navigator for a mixed route: the new maneuver isn't
+understood by 0.4.0 even though both versions read wayfind-graph/2 input.
 
 ```ts
 import { initialize, Router, Navigator } from 'wayfind';
@@ -139,8 +162,13 @@ Opposite turns on joins of at most 8 m cancel into continuing along the route
 or a slight turn. Unnamed joins of up to 25 m between nearly parallel arms
 receive the same treatment. Entrance spurs and short joins do not trigger
 minor turns below 60°; genuine junctions retain their turns and forks.
-Ordinary maneuvers are spaced by 10 m; arrival and typed indoor actions can
-be closer. Close ordinary decisions that cannot cancel are retained in
+Ordinary outdoor maneuvers are spaced by 10 m. Indoor smoothing only folds a
+short, near-aligned pair on one uninterrupted same-floor corridor, with
+junction, door and accessibility boundaries preserved. At most one close
+decision is appended to an ordinary indoor instruction; unmerged decisions
+remain available. Consecutive same-direction stairs in one building can be
+announced as a single run to the final level without removing any landing,
+segment, or physical route cost. Arrival and typed actions can be closer. Close ordinary decisions that cannot cancel are retained in
 `following_actions` and spoken together. Outdoor turns can reference landmarks;
 a turn folded into departure excludes the origin from its landmark choices.
 `leads_to_arrival` marks the last instruction before arrival.

@@ -173,6 +173,9 @@ pub struct GraphData {
     pub names: Vec<String>,
     pub flags: Flags,
     pub targets: BTreeMap<String, Vec<usize>>,
+    /// Optional display strings. They never participate in routing identity.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub room_targets: BTreeSet<String>,
     #[serde(default)]
@@ -231,6 +234,7 @@ impl Edge {
             Mode::Bike => BIKE,
         };
         self.flags & permission != 0
+            && (mode != Mode::Bike || self.levels == [0, 0])
             && match self.kind {
                 EdgeKind::Stairs => mode == Mode::Walk && !avoid_steps,
                 EdgeKind::Lift => mode == Mode::Walk,
@@ -326,6 +330,7 @@ pub struct Graph {
     pub(crate) edges: Vec<Edge>,
     pub(crate) adjacency: Vec<Vec<(usize, usize)>>,
     pub(crate) targets: BTreeMap<String, Vec<usize>>,
+    labels: BTreeMap<String, String>,
     pub(crate) room_targets: BTreeSet<String>,
     pub(crate) landmarks: Vec<Landmark>,
     index: RTree<IndexedSegment>,
@@ -492,6 +497,15 @@ impl Graph {
             node_data: data.nodes,
             edges,
             adjacency,
+            labels: data
+                .labels
+                .into_iter()
+                .filter_map(|(id, label)| {
+                    let trimmed = label.trim();
+                    (data.targets.contains_key(&id) && !trimmed.is_empty())
+                        .then(|| (id, trimmed.to_owned()))
+                })
+                .collect(),
             targets: data.targets,
             room_targets: data.room_targets,
             landmarks: data.landmarks,
@@ -508,6 +522,11 @@ impl Graph {
     }
     pub fn targets(&self) -> &BTreeMap<String, Vec<usize>> {
         &self.targets
+    }
+
+    /// Human-facing label only. Callers retain the original target id.
+    pub fn target_label(&self, target_id: &str) -> Option<&str> {
+        self.labels.get(target_id).map(String::as_str)
     }
 
     pub fn snap(

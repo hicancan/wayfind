@@ -35,6 +35,7 @@ fn action(kind: ManeuverType, modifier: Modifier) -> &'static str {
         ManeuverType::ExitLift => "出电梯",
         ManeuverType::ExitStairs => "离开楼梯",
         ManeuverType::Continue => "沿路直行",
+        ManeuverType::ModeChange => "停车，步行进入",
         ManeuverType::Depart => "出发",
         ManeuverType::Arrive => "到达",
     }
@@ -66,8 +67,42 @@ fn turn_action(
         .map_or(String::new(), |n| format!("进入{n}"));
     format!("{prefix}{}{road}", turn(modifier))
 }
+fn label(m: &Maneuver) -> Option<&str> {
+    m.target_label
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(m.target_id.as_deref())
+}
+
+fn mode_change(m: &Maneuver) -> String {
+    let entrance = match label(m) {
+        Some(name) if name.ends_with('楼') => format!("{name}门"),
+        Some(name) if name.ends_with('馆') || name.ends_with("中心") || name.ends_with("大厦") => {
+            format!("{name}入口")
+        }
+        Some(name) => format!("{name}楼门"),
+        None => "楼门".into(),
+    };
+    let approach = m.walk_to_entrance_m.unwrap_or(0.0);
+    if approach <= 1.0 {
+        format!(
+            "在{entrance}{}停车，步行进入",
+            if entrance.ends_with("入口") {
+                ""
+            } else {
+                "口"
+            }
+        )
+    } else {
+        format!(
+            "在距{entrance}步行 {:.0} 米的骑行道交接点下车，沿路线步行进入",
+            approach.ceil()
+        )
+    }
+}
+
 fn arrival(m: &Maneuver, nearby: bool) -> String {
-    let destination = m.target_id.as_deref().unwrap_or("目的地");
+    let destination = label(m).unwrap_or("目的地");
     let side = match m.modifier {
         Modifier::Left => "左侧",
         Modifier::Right => "右侧",
@@ -118,14 +153,14 @@ pub fn chinese(m: &Maneuver, mode: Mode) -> String {
     if m.kind == ManeuverType::Arrive {
         return arrival(m, false);
     }
+    if m.kind == ManeuverType::ModeChange {
+        return mode_change(m);
+    }
     let name = m.way_name.as_deref().filter(|s| !s.is_empty());
     let walk = if mode == Mode::Walk { "走" } else { "前行" };
     let mut text = match m.kind {
         ManeuverType::Depart => {
-            let from = m
-                .target_id
-                .as_ref()
-                .map_or("出发".into(), |id| format!("从{id}出发"));
+            let from = label(m).map_or("出发".into(), |name| format!("从{name}出发"));
             if m.from_level.is_some() && m.distance_to_next_m <= 1e-6 {
                 return from;
             }
@@ -141,6 +176,7 @@ pub fn chinese(m: &Maneuver, mode: Mode) -> String {
         | ManeuverType::Door
         | ManeuverType::ExitStairs
         | ManeuverType::ExitLift => threshold_action(m),
+        ManeuverType::ModeChange => return mode_change(m),
         ManeuverType::Arrive => return arrival(m, false),
     };
     let mut last_offset = m.offset_m;
@@ -192,7 +228,9 @@ pub fn chinese_advance(m: &Maneuver, distance_m: f64) -> String {
     let text = if m.kind == ManeuverType::Turn {
         turn_action(m.modifier, m.way_name.as_deref(), m.landmark.as_ref())
     } else if m.kind == ManeuverType::Arrive {
-        format!("到达{}", m.target_id.as_deref().unwrap_or("目的地"))
+        format!("到达{}", label(m).unwrap_or("目的地"))
+    } else if m.kind == ManeuverType::ModeChange {
+        mode_change(m)
     } else if m.from_level.is_some() {
         threshold_action(m)
     } else {
@@ -235,6 +273,8 @@ mod tests {
             distance_to_next_m: 120.0,
             way_name: Some("甲路".into()),
             target_id: None,
+            target_label: None,
+            walk_to_entrance_m: None,
             from_level: None,
             to_level: None,
             room: false,

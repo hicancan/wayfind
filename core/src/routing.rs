@@ -11,6 +11,7 @@ use crate::{
 };
 
 mod quality;
+mod transfer;
 use quality::Rejection;
 
 #[derive(Clone, Debug)]
@@ -267,7 +268,22 @@ impl Graph {
                 "alternatives must be 1..=3 and snap distance finite and nonnegative".into(),
             ));
         }
+        let walk_request;
+        let request = if request.mode == Mode::Bike && self.is_indoor(&request.origin)? {
+            walk_request = RouteRequest {
+                mode: Mode::Walk,
+                ..request.clone()
+            };
+            &walk_request
+        } else {
+            request
+        };
         let origin = self.resolve(&request.origin, request)?;
+        if request.mode == Mode::Bike && self.is_indoor(&request.destination)? {
+            return Ok(RouteResponse {
+                routes: vec![self.bike_to_indoor(&origin, request)?],
+            });
+        }
         let destination = self.resolve(&request.destination, request)?;
         let mut penalties = vec![1.0; self.edges.len()];
         let best = self.search(&origin, &destination, request, &penalties)?;
@@ -375,14 +391,32 @@ impl Graph {
         destination: &Resolved,
         request: &RouteRequest,
     ) -> Route {
+        let mut route = self.materialize_geometry(path, origin, destination, request.mode);
+        self.finalize(&mut route, request);
+        route
+    }
+
+    fn finalize(&self, route: &mut Route, request: &RouteRequest) {
+        route.maneuvers = maneuvers::generate(self, route, request);
+        route.via = crate::summary::via(self, route, request);
+    }
+
+    fn materialize_geometry(
+        &self,
+        path: &[Traversal],
+        origin: &Resolved,
+        destination: &Resolved,
+        mode: Mode,
+    ) -> Route {
         let mut route = Route {
-            mode: request.mode,
+            mode,
             via: String::new(),
             geometry: Vec::new(),
             path: Vec::new(),
             geometry_offsets_m: Vec::new(),
             distance_m: 0.0,
             duration_s: 0.0,
+            mode_change: None,
             segments: Vec::new(),
             maneuvers: Vec::new(),
         };
@@ -437,7 +471,7 @@ impl Graph {
                     .map(|(p, f)| self.path_point(edge, p, f, traversal.from))
                     .collect(),
                 distance,
-                traversal.duration(self, request.mode),
+                traversal.duration(self, mode),
                 Some(traversal.edge),
                 edge.name.clone(),
                 edge.kind,
@@ -461,8 +495,6 @@ impl Graph {
                 EdgeKind::Path,
             );
         }
-        route.maneuvers = maneuvers::generate(self, &route, request);
-        route.via = crate::summary::via(self, &route, request);
         route
     }
 
@@ -536,6 +568,7 @@ fn append(
         kind,
         from_level: points[0].level,
         to_level: points[points.len() - 1].level,
+        mode: None,
     });
     route.distance_m += distance_m;
     route.duration_s += duration_s;

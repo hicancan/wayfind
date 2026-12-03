@@ -130,6 +130,33 @@ mod tests {
     }
 
     #[test]
+    fn bike_then_walk_and_labels_round_trip_through_native_json() {
+        let graph = r#"{"format":"wayfind-graph/2","nodes":[[0,0,0,0],[0.001,0,0,0],[0.001,0,1,0,"hall"],[0.0011,0,1,0,"hall"]],
+            "edges":[[0,1,111,3,-1,"path"],[1,2,0,1,-1,"door"],[2,3,11,1,-1,"path"]],"shapes":[[],[],[]],"names":[],
+            "flags":{"walk":1,"bike":2,"steps":4,"connector":8},"targets":{"gate":[0],"hall":[1],"room":[3]},
+            "labels":{"gate":"甲门","hall":"甲楼","room":"乙室"},"room_targets":["room"]}"#;
+        let request = r#"{"origin":{"type":"target","id":"gate"},"destination":{"type":"target","id":"room"},"mode":"bike"}"#;
+        let router = Router::new(graph.into()).unwrap();
+        let response: serde_json::Value =
+            serde_json::from_str(&router.route(request.into()).unwrap()).unwrap();
+        let route = &response["routes"][0];
+        assert_eq!(route["mode_change"]["to"], "walk");
+        assert_eq!(
+            route["maneuvers"].as_array().unwrap().last().unwrap()["target_id"],
+            "room"
+        );
+        let nav = Navigator::new(route.to_string()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&nav.update(0.0011, 0., 1, 1., None, 120_000.).unwrap()).unwrap();
+        assert_eq!(v["active_mode"], "walk");
+        assert_eq!(v["arrived"], true);
+        assert!(v["voice_prompts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("乙室"));
+    }
+
+    #[test]
     fn errors_cross_the_adapter_and_leave_the_session_usable() {
         assert!(Router::new("{}".into()).is_err());
         assert!(Navigator::new("{}".into()).is_err());

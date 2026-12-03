@@ -142,3 +142,40 @@ describe('real WASM typed API', () => {
     } finally { router.free(); }
   });
 });
+
+describe('v0.4.1 graph/2 and mixed-mode wire', () => {
+  it('keeps stable target IDs, localizes text, and plans bike outside then walk to the room', () => {
+    const source: GraphData = {
+      ...graph,
+      nodes: [[0,0,0,0],[0.001,0,0,0],[0.001,0,1,0,'hall'],[0.0011,0,1,0,'hall']],
+      edges: [[0,1,111,3,0,'path'],[1,2,0,1,-1,'door'],[2,3,11,1,-1,'path']],
+      shapes: [[],[],[]], targets: {gate:[0],hall:[1],room:[3]}, room_targets:['room'],
+      labels: {gate:'甲门',hall:'甲楼',room:'乙室'},
+    };
+    const router = new Router(source);
+    const opts: RouteRequest = {mode:'bike', origin:{type:'target',id:'gate'},destination:{type:'target',id:'room'},alternatives:3};
+    try {
+      const {routes} = router.route(opts);
+      expect(routes).toHaveLength(1);
+      const route = routes[0];
+      expect(route.mode_change).toMatchObject({from:'bike',to:'walk',building:'hall',walk_to_entrance_m:0});
+      expect(route.segments.map(s=>s.mode)).toEqual(['bike','walk','walk']);
+      expect(route.maneuvers.find(m=>m.type==='mode_change')?.instruction).toBe('在甲楼门口停车，步行进入');
+      expect(route.maneuvers[0]).toMatchObject({target_id:'gate',target_label:'甲门'});
+      expect(route.maneuvers.at(-1)).toMatchObject({target_id:'room',target_label:'乙室'});
+      const nav = new Navigator(route);
+      try {
+        expect(nav.update(0,0,0,1,null,0).active_mode).toBe('bike');
+        expect(nav.update(0.001,0,0,1,null,30_000).active_mode).toBe('walk');
+        expect(nav.update(0.0011,0,0,1,null,40_000).arrived).toBe(false);
+        expect(nav.update(0.0011,0,1,1,null,50_000).arrived).toBe(true);
+      } finally { nav.free(); }
+      const back = router.route({...opts, origin:opts.destination,destination:opts.origin}).routes[0];
+      expect(back.mode).toBe('walk');
+      expect(back.mode_change).toBeUndefined();
+      const old = new Router({...source,labels:undefined});
+      try { expect(old.route(opts).routes[0].maneuvers[0].instruction).toContain('从gate出发'); }
+      finally { old.free(); }
+    } finally { router.free(); }
+  });
+});

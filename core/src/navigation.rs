@@ -67,7 +67,7 @@ impl Navigator {
         let elapsed = self
             .last_timestamp
             .map_or(0.0, |last| (timestamp_ms - last) / 1000.0);
-        let speed = if self.route.mode == Mode::Bike {
+        let speed = if self.route.mode_at(self.progress) == Mode::Bike {
             4.2
         } else {
             1.25
@@ -235,6 +235,11 @@ impl Navigator {
             distance_travelled_m: self.progress,
             distance_remaining_m: (self.route.distance_m - self.progress).max(0.0),
             eta_s,
+            active_mode: self
+                .route
+                .mode_change
+                .as_ref()
+                .map(|_| self.route.mode_at(self.progress)),
             matched_position: if self.arrived {
                 end_position
             } else if !outside && best.1 + 1e-6 >= self.progress {
@@ -303,6 +308,7 @@ impl Navigator {
                         crate::ManeuverType::Door
                             | crate::ManeuverType::Stairs
                             | crate::ManeuverType::Lift
+                            | crate::ManeuverType::ModeChange
                     )
                 {
                     text.push_str("，");
@@ -320,16 +326,9 @@ impl Navigator {
             }
             self.announced[0] = 7;
         }
-        let early = if self.route.mode == Mode::Bike {
-            200.0
-        } else {
-            100.0
-        };
-        let now = if self.route.mode == Mode::Bike {
-            12.0
-        } else {
-            8.0
-        };
+        let mode = self.route.mode_at(self.progress);
+        let early = if mode == Mode::Bike { 200.0 } else { 100.0 };
+        let now = if mode == Mode::Bike { 12.0 } else { 8.0 };
         for index in 1..=last {
             let maneuver = &self.route.maneuvers[index];
             let distance = maneuver.offset_m - self.progress;
@@ -401,6 +400,20 @@ fn validate_route(route: &Route) -> Result<()> {
     {
         return Err(invalid());
     }
+    if let Some(change) = &route.mode_change {
+        if route.mode != Mode::Bike
+            || change.from != Mode::Bike
+            || change.to != Mode::Walk
+            || change.geometry_index >= route.geometry.len() - 1
+            || route.path[change.geometry_index].level != 0
+            || !metric(change.offset_m)
+            || !metric(change.walk_to_entrance_m)
+            || (offsets[change.geometry_index] - change.offset_m).abs() > 1e-5
+            || change.offset_m + change.walk_to_entrance_m > route.distance_m + 1e-5
+        {
+            return Err(invalid());
+        }
+    }
     let mut end = 0;
     let mut duration = 0.0;
     for s in &route.segments {
@@ -415,6 +428,18 @@ fn validate_route(route: &Route) -> Result<()> {
         {
             return Err(invalid());
         }
+        if let Some(change) = &route.mode_change {
+            let expected = route.mode_at_vertex(s.geometry_start);
+            if s.mode != Some(expected)
+                || (expected == Mode::Bike
+                    && (s.from_level != 0
+                        || s.to_level != 0
+                        || (s.geometry_start < change.geometry_index
+                            && s.geometry_end > change.geometry_index)))
+            {
+                return Err(invalid());
+            }
+        }
         duration += s.duration_s;
         end = s.geometry_end;
     }
@@ -422,6 +447,7 @@ fn validate_route(route: &Route) -> Result<()> {
         return Err(invalid());
     }
     let mut previous = 0.0;
+    let mut mode_count = 0;
     for m in &route.maneuvers {
         geo::validate_position(m.position)?;
         if !metric(m.offset_m)
@@ -432,6 +458,20 @@ fn validate_route(route: &Route) -> Result<()> {
             || !m.bearing_after.is_finite()
         {
             return Err(invalid());
+        }
+        if m.kind == crate::ManeuverType::ModeChange {
+            mode_count += 1;
+            let Some(change) = &route.mode_change else {
+                return Err(invalid());
+            };
+            if (change.offset_m - m.offset_m).abs() > 1e-5
+                || geo::haversine(m.position, route.path[change.geometry_index].position) > 1e-5
+                || m.walk_to_entrance_m != Some(change.walk_to_entrance_m)
+                || m.from_level != Some(0)
+                || m.to_level != Some(0)
+            {
+                return Err(invalid());
+            }
         }
         if let Some(landmark) = &m.landmark {
             geo::validate_position(landmark.at)?;
@@ -452,7 +492,9 @@ fn validate_route(route: &Route) -> Result<()> {
                 || action.offset_m > m.offset_m + m.distance_to_next_m + 1e-5
                 || matches!(
                     action.kind,
-                    crate::ManeuverType::Depart | crate::ManeuverType::Arrive
+                    crate::ManeuverType::Depart
+                        | crate::ManeuverType::Arrive
+                        | crate::ManeuverType::ModeChange
                 )
             {
                 return Err(invalid());
@@ -462,7 +504,8 @@ fn validate_route(route: &Route) -> Result<()> {
         previous = m.offset_m;
     }
     use crate::ManeuverType::{Arrive, Depart};
-    if route.maneuvers[0].kind != Depart
+    if mode_count != usize::from(route.mode_change.is_some())
+        || route.maneuvers[0].kind != Depart
         || route.maneuvers[0].offset_m != 0.0
         || route.maneuvers[route.maneuvers.len() - 1].kind != Arrive
         || (previous - route.distance_m).abs() > 1e-5

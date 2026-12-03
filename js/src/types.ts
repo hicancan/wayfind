@@ -12,6 +12,7 @@ export interface GraphData {
   names: string[];
   flags: { walk: 1; bike: 2; steps: 4; connector: 8; public?: 16 };
   targets: Record<string, number[]>;
+  labels?: Record<string, string>;
   room_targets?: string[];
   landmarks?: Landmark[];
 }
@@ -37,7 +38,7 @@ export interface RouteRequest {
   alternatives?: 1 | 2 | 3;
 }
 
-export type ManeuverType = 'depart' | 'turn' | 'continue' | 'door' | 'stairs' | 'lift' | 'exit_stairs' | 'exit_lift' | 'arrive';
+export type ManeuverType = 'depart' | 'mode_change' | 'turn' | 'continue' | 'door' | 'stairs' | 'lift' | 'exit_stairs' | 'exit_lift' | 'arrive';
 export type Modifier = 'ahead' | 'slight_left' | 'left' | 'sharp_left' | 'slight_right' | 'right' | 'sharp_right';
 export interface Maneuver {
   type: ManeuverType;
@@ -49,6 +50,8 @@ export interface Maneuver {
   distance_to_next_m: number;
   way_name: string | null;
   target_id: string | null;
+  target_label?: string;
+  walk_to_entrance_m?: number;
   from_level?: number;
   to_level?: number;
   room: boolean;
@@ -69,6 +72,16 @@ export interface RouteSegment {
   kind: EdgeKind;
   from_level: number;
   to_level: number;
+  mode?: Mode;
+}
+
+export interface ModeChange {
+  geometry_index: number;
+  offset_m: number;
+  from: 'bike';
+  to: 'walk';
+  building?: string;
+  walk_to_entrance_m: number;
 }
 
 export interface Route {
@@ -79,6 +92,7 @@ export interface Route {
   geometry_offsets_m: number[];
   distance_m: number;
   duration_s: number;
+  mode_change?: ModeChange;
   segments: RouteSegment[];
   maneuvers: Maneuver[];
 }
@@ -91,6 +105,7 @@ export interface NavigationUpdate {
   distance_travelled_m: number;
   distance_remaining_m: number;
   eta_s: number;
+  active_mode?: Mode;
   matched_position: Position;
   matched_level: number;
   matched_distance_m: number;

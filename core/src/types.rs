@@ -120,17 +120,46 @@ pub struct Route {
     pub geometry_offsets_m: Vec<f64>,
     pub distance_m: f64,
     pub duration_s: f64,
+    /// A bike request may end cycling once at an exterior approach and continue on foot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_change: Option<ModeChange>,
     pub segments: Vec<RouteSegment>,
     pub maneuvers: Vec<Maneuver>,
 }
 
 impl Route {
+    pub fn mode_at(&self, offset_m: f64) -> Mode {
+        self.mode_change
+            .as_ref()
+            .filter(|at| offset_m >= at.offset_m - 1e-6)
+            .map_or(self.mode, |at| at.to)
+    }
+
+    pub(crate) fn mode_at_vertex(&self, vertex: usize) -> Mode {
+        self.mode_change
+            .as_ref()
+            .filter(|at| vertex >= at.geometry_index)
+            .map_or(self.mode, |at| at.to)
+    }
+
     pub(crate) fn level_leg_indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.segments
             .iter()
             .filter(|s| s.from_level == s.to_level)
             .flat_map(|s| s.geometry_start..s.geometry_end)
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModeChange {
+    pub geometry_index: usize,
+    pub offset_m: f64,
+    pub from: Mode,
+    pub to: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub building: Option<String>,
+    /// Declared walking distance from the cycling endpoint to the used entrance.
+    pub walk_to_entrance_m: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -146,12 +175,15 @@ pub struct RouteSegment {
     pub kind: EdgeKind,
     pub from_level: i32,
     pub to_level: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManeuverType {
     Depart,
+    ModeChange,
     Turn,
     Continue,
     Door,
@@ -219,6 +251,10 @@ pub struct Maneuver {
     #[serde(default)]
     pub target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_to_entrance_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_level: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_level: Option<i32>,
@@ -263,6 +299,8 @@ pub struct NavigationUpdate {
     pub distance_travelled_m: f64,
     pub distance_remaining_m: f64,
     pub eta_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mode: Option<Mode>,
     pub matched_position: Position,
     pub matched_level: i32,
     pub matched_distance_m: f64,

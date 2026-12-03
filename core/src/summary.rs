@@ -20,7 +20,7 @@ pub(crate) fn via(graph: &Graph, route: &Route, request: &RouteRequest) -> Strin
     let is_endpoint = |name: &str| {
         [&request.origin, &request.destination]
             .iter()
-            .any(|e| matches!(e, Endpoint::Target { id } if id == name))
+            .any(|e| matches!(e, Endpoint::Target { id } if id == name || graph.target_label(id) == Some(name)))
     };
     // Count actual route metres near each landmark, weighted by proximity.
     // Sampling prevents a long bent segment's midpoint from misrepresenting it.
