@@ -1,8 +1,8 @@
 use serde::Serialize;
 
 use crate::{
-    geo, instructions, Error, ManeuverDistance, Mode, NavigationUpdate, PromptStage, Result, Route,
-    VoicePrompt,
+    geo, instructions, BranchChoice, Error, Maneuver, ManeuverDistance, ManeuverType, Mode,
+    NavigationUpdate, PromptStage, Result, Route, VoicePrompt,
 };
 
 /// One mutable session per trip. Timestamps are monotonic milliseconds since
@@ -179,8 +179,23 @@ impl Navigator {
         let destination = &self.route.path[self.route.path.len() - 1];
         let (end_position, end_level) = (destination.position, destination.level);
         let indoor_arrival = end_level != 0;
+        let decision_plan = self.route.maneuvers[0].guidance_level.is_some();
+        let remaining = self.route.distance_m - self.progress;
+        // Don't declare arrival on the wrong side of a coincident room
+        // threshold, before its action is announced. Old serialized routes
+        // retain their previous matching behavior.
+        let ready = if decision_plan {
+            remaining <= 0.5
+                && self.route.maneuvers.iter().enumerate().all(|(i, m)| {
+                    m.kind != ManeuverType::Door
+                        || (self.route.distance_m - m.offset_m > 5.0)
+                        || self.announced[i] & 4 != 0
+                })
+        } else {
+            !indoor_arrival || remaining <= 12.0
+        };
         if end_level == level
-            && (!indoor_arrival || self.route.distance_m - self.progress <= 12.0)
+            && ready
             && geo::haversine(position, end_position) <= if indoor_arrival { 4.0 } else { 15.0 }
         {
             self.arrived = true;
@@ -297,6 +312,9 @@ impl Navigator {
         if off_route {
             return prompts;
         }
+        if self.route.maneuvers[0].guidance_level.is_some() {
+            return self.decision_prompts();
+        }
         if self.announced[0] == 0 {
             if self.progress < 20.0 {
                 let mut text = self.route.maneuvers[0].instruction.clone();
@@ -372,6 +390,100 @@ impl Navigator {
         }
         prompts
     }
+
+    fn decision_prompts(&mut self) -> Vec<VoicePrompt> {
+        let mut prompts = Vec::new();
+        let last = self.route.maneuvers.len() - 1;
+        for index in 0..last {
+            if self.announced[index] & 4 != 0 {
+                continue;
+            }
+            let parent = &self.route.maneuvers[index];
+            let mode = self.route.mode_at(self.progress);
+            let distance = parent.offset_m - self.progress;
+            // On a mid-route resume, say only decisions still ahead, not the
+            // already passed first arm of a compound instruction.
+            let amended;
+            let maneuver = if distance < -0.5 {
+                if let Some(suffix) = pending_suffix(parent, self.progress, self.level, mode) {
+                    amended = suffix;
+                    &amended
+                } else {
+                    self.announced[index] = 7;
+                    continue;
+                }
+            } else {
+                parent
+            };
+            if maneuver.guidance_level != Some(self.level) {
+                continue;
+            }
+            let distance = (maneuver.offset_m - self.progress).max(0.0);
+            let speed = if mode == Mode::Bike { 4.2 } else { 1.25 };
+            // Give the whole single utterance time to be understood before
+            // the primary junction. This is lead time, not a geometry filter.
+            let chars = maneuver.instruction.chars().count() as f64;
+            let lead = (2.0 + chars / 5.0) * speed;
+            if distance > lead {
+                break;
+            }
+            let text = if (index == 0 && maneuver.offset_m == 0.0) || distance <= 0.5 {
+                maneuver.instruction.clone()
+            } else {
+                instructions::chinese_advance(maneuver, distance)
+            };
+            self.announced[index] = 7;
+            self.last_prompt_progress = Some(self.progress);
+            prompts.push(VoicePrompt {
+                maneuver_index: index,
+                stage: if index == 0 && maneuver.offset_m == 0.0 {
+                    PromptStage::Depart
+                } else if distance <= 0.5 {
+                    PromptStage::Now
+                } else {
+                    PromptStage::Approach
+                },
+                text,
+            });
+            // No repeated phases or independently fired following actions.
+            // Other cards can speak at a later fix.
+            break;
+        }
+        prompts
+    }
+}
+
+fn pending_suffix(parent: &Maneuver, progress: f64, level: i32, mode: Mode) -> Option<Maneuver> {
+    let (index, (action, anchor)) =
+        parent
+            .following_actions
+            .iter()
+            .enumerate()
+            .find_map(|(index, action)| {
+                let anchor = action.anchor.as_ref()?;
+                (anchor.level == level && action.offset_m >= progress - 0.5)
+                    .then_some((index, (action, anchor)))
+            })?;
+    let mut m = parent.clone();
+    m.kind = action.kind;
+    m.modifier = action.modifier;
+    m.position = anchor.position;
+    m.bearing_before = anchor.bearing_before;
+    m.bearing_after = anchor.bearing_after;
+    m.offset_m = action.offset_m;
+    m.distance_to_next_m -= m.offset_m - parent.offset_m;
+    m.way_name = action.way_name.clone();
+    m.target_id = None;
+    m.target_label = None;
+    m.walk_to_entrance_m = None;
+    m.from_level = None;
+    m.to_level = None;
+    m.landmark = action.landmark.clone();
+    m.choice = action.choice.clone();
+    m.guidance_level = Some(anchor.level);
+    m.following_actions = parent.following_actions[index + 1..].to_vec();
+    m.instruction = instructions::chinese(&m, mode);
+    Some(m)
 }
 
 fn validate_route(route: &Route) -> Result<()> {
@@ -448,7 +560,25 @@ fn validate_route(route: &Route) -> Result<()> {
     }
     let mut previous = 0.0;
     let mut mode_count = 0;
-    for m in &route.maneuvers {
+    let matches_anchor = |offset: f64, position, level| {
+        let start = offsets.partition_point(|p| *p < offset - 1e-5);
+        offsets
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take_while(|(_, p)| **p <= offset + 1e-5)
+            .any(|(i, _)| {
+                route.path[i].level == level && geo::haversine(route.geometry[i], position) <= 1e-5
+            })
+    };
+    let well_formed_choice = |c: &BranchChoice| {
+        c.ordinal >= 1
+            && c.ordinal <= c.count
+            && (c.count >= 2 || c.turn_back)
+            && (!c.forward || (!c.backward && !c.turn_back && c.arm_kind == crate::EdgeKind::Path))
+    };
+    let decision_plan = route.maneuvers[0].guidance_level.is_some();
+    for (i, m) in route.maneuvers.iter().enumerate() {
         geo::validate_position(m.position)?;
         if !metric(m.offset_m)
             || m.offset_m < previous
@@ -458,6 +588,19 @@ fn validate_route(route: &Route) -> Result<()> {
             || !m.bearing_after.is_finite()
         {
             return Err(invalid());
+        }
+        if decision_plan {
+            let gap = route
+                .maneuvers
+                .get(i + 1)
+                .map_or(0.0, |next| next.offset_m - m.offset_m);
+            if (m.distance_to_next_m - gap).abs() > 1e-5
+                || m.guidance_level
+                    .is_none_or(|level| !matches_anchor(m.offset_m, m.position, level))
+                || m.choice.as_ref().is_some_and(|c| !well_formed_choice(c))
+            {
+                return Err(invalid());
+            }
         }
         if m.kind == crate::ManeuverType::ModeChange {
             mode_count += 1;
@@ -481,6 +624,22 @@ fn validate_route(route: &Route) -> Result<()> {
         }
         let mut action_offset = m.offset_m;
         for action in &m.following_actions {
+            if decision_plan {
+                let Some(anchor) = &action.anchor else {
+                    return Err(invalid());
+                };
+                geo::validate_position(anchor.position)?;
+                if !anchor.bearing_before.is_finite()
+                    || !anchor.bearing_after.is_finite()
+                    || !matches_anchor(action.offset_m, anchor.position, anchor.level)
+                    || action
+                        .choice
+                        .as_ref()
+                        .is_none_or(|c| !well_formed_choice(c))
+                {
+                    return Err(invalid());
+                }
+            }
             if let Some(landmark) = &action.landmark {
                 geo::validate_position(landmark.at)?;
                 if landmark.name.trim().is_empty() {

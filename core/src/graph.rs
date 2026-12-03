@@ -330,6 +330,7 @@ pub struct Graph {
     pub(crate) edges: Vec<Edge>,
     pub(crate) adjacency: Vec<Vec<(usize, usize)>>,
     pub(crate) targets: BTreeMap<String, Vec<usize>>,
+    pub(crate) target_nodes: BTreeSet<usize>,
     labels: BTreeMap<String, String>,
     pub(crate) room_targets: BTreeSet<String>,
     pub(crate) landmarks: Vec<Landmark>,
@@ -506,6 +507,7 @@ impl Graph {
                         .then(|| (id, trimmed.to_owned()))
                 })
                 .collect(),
+            target_nodes: data.targets.values().flatten().copied().collect(),
             targets: data.targets,
             room_targets: data.room_targets,
             landmarks: data.landmarks,

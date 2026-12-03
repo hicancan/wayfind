@@ -6,8 +6,9 @@ use std::{
 use crate::{
     geo,
     graph::{Edge, PUBLIC},
-    maneuvers, EdgeKind, Endpoint, Error, Graph, Mode, Position, Result, Route, RoutePoint,
-    RouteRequest, RouteResponse, RouteSegment, Snap,
+    maneuvers::{self, TrailEnd},
+    EdgeKind, Endpoint, Error, Graph, Mode, Position, Result, Route, RoutePoint, RouteRequest,
+    RouteResponse, RouteSegment, Snap,
 };
 
 mod quality;
@@ -391,13 +392,13 @@ impl Graph {
         destination: &Resolved,
         request: &RouteRequest,
     ) -> Route {
-        let mut route = self.materialize_geometry(path, origin, destination, request.mode);
-        self.finalize(&mut route, request);
+        let (mut route, trail) = self.materialize_geometry(path, origin, destination, request.mode);
+        self.finalize(&mut route, &trail, request);
         route
     }
 
-    fn finalize(&self, route: &mut Route, request: &RouteRequest) {
-        route.maneuvers = maneuvers::generate(self, route, request);
+    fn finalize(&self, route: &mut Route, trail: &[TrailEnd], request: &RouteRequest) {
+        route.maneuvers = maneuvers::generate(self, route, trail, request);
         route.via = crate::summary::via(self, route, request);
     }
 
@@ -407,7 +408,8 @@ impl Graph {
         origin: &Resolved,
         destination: &Resolved,
         mode: Mode,
-    ) -> Route {
+    ) -> (Route, Vec<TrailEnd>) {
+        let mut trail = Vec::new();
         let mut route = Route {
             mode,
             via: String::new(),
@@ -448,6 +450,7 @@ impl Graph {
         route.path.push(start.clone());
         route.geometry_offsets_m.push(0.0);
         if let Some(snap) = &origin.snap {
+            let previous = route.segments.len();
             append(
                 &mut route,
                 vec![start, self.snap_point(snap)],
@@ -457,6 +460,9 @@ impl Graph {
                 None,
                 EdgeKind::Path,
             );
+            if route.segments.len() > previous {
+                trail.push(TrailEnd::default());
+            }
         }
         for traversal in path {
             if (traversal.to - traversal.from).abs() < 1e-12 {
@@ -464,6 +470,7 @@ impl Graph {
             }
             let edge = &self.edges[traversal.edge];
             let distance = traversal.distance(self);
+            let previous = route.segments.len();
             append(
                 &mut route,
                 edge.slice(traversal.from, traversal.to)
@@ -476,9 +483,25 @@ impl Graph {
                 edge.name.clone(),
                 edge.kind,
             );
+            if route.segments.len() > previous {
+                let end = |fraction: f64| {
+                    if fraction <= 1e-12 {
+                        Some(edge.a)
+                    } else if fraction >= 1.0 - 1e-12 {
+                        Some(edge.b)
+                    } else {
+                        None
+                    }
+                };
+                trail.push(TrailEnd {
+                    start: end(traversal.from),
+                    end: end(traversal.to),
+                });
+            }
         }
         if let (Some(true_point), Some(snap)) = (destination.true_position, &destination.snap) {
             let point = self.snap_point(snap);
+            let previous = route.segments.len();
             append(
                 &mut route,
                 vec![
@@ -494,8 +517,11 @@ impl Graph {
                 None,
                 EdgeKind::Path,
             );
+            if route.segments.len() > previous {
+                trail.push(TrailEnd::default());
+            }
         }
-        route
+        (route, trail)
     }
 
     fn snap_point(&self, snap: &Snap) -> RoutePoint {

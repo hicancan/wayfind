@@ -55,8 +55,10 @@ impl Graph {
             snap: None,
             nodes: vec![best.boundary],
         };
-        let mut route = self.materialize_geometry(&best.bicycle, origin, &boundary, Mode::Bike);
-        let walking = self.materialize_geometry(&best.walk, &boundary, &destination, Mode::Walk);
+        let (mut route, mut trail) =
+            self.materialize_geometry(&best.bicycle, origin, &boundary, Mode::Bike);
+        let (walking, walking_trail) =
+            self.materialize_geometry(&best.walk, &boundary, &destination, Mode::Walk);
         // Prefer the building actually entered on the selected legal walking leg.
         // Never imply a marked bicycle rack from an exterior road or walk spur.
         let entrance = walking
@@ -95,7 +97,8 @@ impl Graph {
         route.distance_m += walking.distance_m;
         route.duration_s += walking.duration_s;
         route.mode_change = Some(change);
-        self.finalize(&mut route, request);
+        trail.extend(walking_trail);
+        self.finalize(&mut route, &trail, request);
         Ok(route)
     }
 

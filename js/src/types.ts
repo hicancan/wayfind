@@ -20,12 +20,25 @@ export interface GraphData {
 export interface Landmark { name: string; at: Position }
 export type LandmarkRelation = 'ahead' | 'passed' | 'north' | 'east' | 'south' | 'west';
 export interface ManeuverLandmark extends Landmark { relation: LandmarkRelation }
+export interface BranchChoice {
+  reference: 'approach' | 'north';
+  kind: EdgeKind;
+  ordinal: number;
+  count: number;
+  forward: boolean;
+  backward?: boolean;
+  turn_back?: boolean;
+  shared_mouth?: boolean;
+}
+export interface GuidanceAnchor { position: Position; level: number; bearing_before: number; bearing_after: number }
 export interface ManeuverAction {
   kind: ManeuverType;
   modifier: Modifier;
   offset_m: number;
   way_name: string | null;
   landmark: ManeuverLandmark | null;
+  choice?: BranchChoice;
+  anchor?: GuidanceAnchor;
 }
 
 export interface RouteRequest {
@@ -58,6 +71,8 @@ export interface Maneuver {
   landmark: ManeuverLandmark | null;
   leads_to_arrival: boolean;
   following_actions: ManeuverAction[];
+  choice?: BranchChoice;
+  guidance_level?: number;
   instruction: string;
 }
 

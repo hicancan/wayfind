@@ -1,5 +1,8 @@
 //! Language-specific rendering. Routing and navigation never depend on rendered text.
-use crate::{LandmarkRelation, Maneuver, ManeuverLandmark, ManeuverType, Mode, Modifier};
+use crate::{
+    BranchChoice, BranchReference, EdgeKind, LandmarkRelation, Maneuver, ManeuverLandmark,
+    ManeuverType, Mode, Modifier,
+};
 
 pub fn rounded_distance(metres: f64) -> u64 {
     if !metres.is_finite() || metres <= 0.0 {
@@ -150,11 +153,193 @@ fn threshold_action(m: &Maneuver) -> String {
         _ => verb.into(),
     }
 }
+fn measured_distance(metres: f64) -> String {
+    if metres < 10.0 {
+        format!("{:.1} 米", metres.max(0.1))
+    } else {
+        format!("{:.0} 米", metres)
+    }
+}
+
+fn branch_text(
+    choice: &BranchChoice,
+    modifier: Modifier,
+    name: Option<&str>,
+    landmark: Option<&ManeuverLandmark>,
+) -> String {
+    let arm = match choice.arm_kind {
+        EdgeKind::Path => "条支路",
+        EdgeKind::Door => "扇门",
+        EdgeKind::Stairs => "处楼梯",
+        EdgeKind::Lift => "部电梯",
+    };
+    let reference = match choice.reference {
+        BranchReference::Approach => "从左数",
+        BranchReference::North => "从正北顺时针数",
+    };
+    let where_at = landmark.map_or(String::new(), |lm| {
+        let side = match lm.relation {
+            LandmarkRelation::Ahead => "前",
+            LandmarkRelation::Passed => "后",
+            LandmarkRelation::North => "北侧",
+            LandmarkRelation::South => "南侧",
+            LandmarkRelation::East => "东侧",
+            LandmarkRelation::West => "西侧",
+        };
+        format!("在{}{side}，", lm.name)
+    });
+    let turn = if choice.turn_back {
+        "原路掉头，"
+    } else if choice.backward {
+        "选靠来路方向的支路，"
+    } else {
+        ""
+    };
+    let split = if choice.shared_mouth {
+        "（按分开后的方位）"
+    } else {
+        ""
+    };
+    let _ = modifier;
+    let way = name
+        .filter(|name| !name.is_empty())
+        .map_or(String::new(), |name| format!("，进入{name}"));
+    format!(
+        "{where_at}{turn}{reference}第{}{arm}{split}{way}",
+        choice.ordinal
+    )
+}
+
+fn decision_sequence(m: &Maneuver, mode: Mode) -> String {
+    let walking_level = if m.kind == ManeuverType::Door {
+        m.to_level.or(m.guidance_level)
+    } else {
+        m.guidance_level
+    };
+    let indoors = walking_level.is_some_and(|level| level != 0);
+    let path = if indoors {
+        "沿走廊走"
+    } else if mode == Mode::Bike {
+        "沿路骑行"
+    } else {
+        "沿路走"
+    };
+    let first_forward = m.choice.as_ref().is_some_and(|choice| choice.forward);
+    let choice = |m: &Maneuver| {
+        m.choice.as_ref().map(|choice| {
+            branch_text(
+                choice,
+                m.modifier,
+                m.way_name.as_deref(),
+                m.landmark.as_ref(),
+            )
+        })
+    };
+    let mut text = match m.kind {
+        ManeuverType::Depart => {
+            let start = label(m).map_or("出发".to_owned(), |name| format!("从{name}出发"));
+            if let Some(branch) = choice(m) {
+                format!("{start}，{branch}")
+            } else if m.from_level.is_some() && m.distance_to_next_m <= 1e-6 {
+                start
+            } else {
+                let named = m.way_name.as_deref().filter(|s| !s.is_empty());
+                let road = named.map_or(String::new(), |name| format!("沿{name}"));
+                format!("{start}，{road}向{}", direction(m.bearing_after))
+            }
+        }
+        ManeuverType::Turn | ManeuverType::Continue if first_forward => String::new(),
+        ManeuverType::Turn | ManeuverType::Continue => choice(m).unwrap_or_else(|| path.into()),
+        ManeuverType::ModeChange => mode_change(m),
+        ManeuverType::Arrive => return arrival(m, false),
+        _ => {
+            let threshold = threshold_action(m);
+            if let Some(branch) = choice(m) {
+                if matches!(m.kind, ManeuverType::ExitLift | ManeuverType::ExitStairs) {
+                    format!("{}，{branch}", action(m.kind, Modifier::Ahead))
+                } else {
+                    format!("{branch}，{threshold}")
+                }
+            } else {
+                threshold
+            }
+        }
+    };
+    if m.kind == ManeuverType::ModeChange {
+        if let Some(branch) = choice(m) {
+            text.push_str(&format!("，{branch}"));
+        }
+    }
+    let mut cursor = m.offset_m;
+    let mut i = 0;
+    if first_forward {
+        let n = m
+            .following_actions
+            .iter()
+            .take_while(|a| a.choice.as_ref().is_some_and(|c| c.forward))
+            .count();
+        if n == 0 {
+            text.push_str("在岔口选最接近正前方的支路");
+        } else {
+            text.push_str(&format!(
+                "从当前岔口起，连续{}个岔口都选最接近正前方的支路",
+                n + 1
+            ));
+            cursor = m.following_actions[n - 1].offset_m;
+        }
+        i = n;
+    }
+    while let Some(action) = m.following_actions.get(i) {
+        let gap = action.offset_m - cursor;
+        if gap > 1e-6 {
+            text.push_str(&format!("，{path}{}到下一岔口", measured_distance(gap)));
+        } else {
+            text.push_str("，在同一处");
+        }
+        if action.choice.as_ref().is_some_and(|c| c.forward) {
+            let n = m.following_actions[i..]
+                .iter()
+                .take_while(|a| a.choice.as_ref().is_some_and(|c| c.forward))
+                .count();
+            if n == 1 {
+                text.push_str("，选最接近正前方的支路");
+            } else {
+                text.push_str(&format!("，从该岔口起连续{n}个岔口都选最接近正前方的支路"));
+            }
+            cursor = m.following_actions[i + n - 1].offset_m;
+            i += n;
+        } else {
+            if let Some(branch) = &action.choice {
+                text.push_str("，");
+                text.push_str(&branch_text(
+                    branch,
+                    action.modifier,
+                    action.way_name.as_deref(),
+                    action.landmark.as_ref(),
+                ));
+            }
+            cursor = action.offset_m;
+            i += 1;
+        }
+    }
+    let remaining = m.distance_to_next_m - (cursor - m.offset_m);
+    if remaining > 1e-6 && !matches!(m.kind, ManeuverType::Stairs | ManeuverType::Lift) {
+        text.push_str(&format!("，{path}{}", measured_distance(remaining)));
+        if m.leads_to_arrival {
+            text.push_str("到达");
+        }
+    }
+    text
+}
+
 pub fn chinese(m: &Maneuver, mode: Mode) -> String {
     chinese_in_context(m, mode, false)
 }
 
 pub(crate) fn chinese_in_context(m: &Maneuver, mode: Mode, indoors: bool) -> String {
+    if m.guidance_level.is_some() {
+        return decision_sequence(m, mode);
+    }
     if m.kind == ManeuverType::Arrive {
         return arrival(m, false);
     }
@@ -239,6 +424,14 @@ pub(crate) fn chinese_in_context(m: &Maneuver, mode: Mode, indoors: bool) -> Str
     text
 }
 pub fn chinese_advance(m: &Maneuver, distance_m: f64) -> String {
+    if m.guidance_level.is_some() {
+        let context = if distance_m <= 1.0 {
+            "当前处".into()
+        } else {
+            format!("{}后", measured_distance(distance_m))
+        };
+        return format!("{context}，{}", m.instruction);
+    }
     let text = if m.kind == ManeuverType::Turn {
         turn_action(m.modifier, m.way_name.as_deref(), m.landmark.as_ref())
     } else if m.kind == ManeuverType::Arrive {
@@ -295,6 +488,8 @@ mod tests {
             landmark: None,
             leads_to_arrival: false,
             following_actions: vec![],
+            choice: None,
+            guidance_level: None,
             instruction: String::new(),
         }
     }

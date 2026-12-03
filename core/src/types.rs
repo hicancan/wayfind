@@ -225,7 +225,52 @@ pub enum LandmarkRelation {
     West,
 }
 
-/// A decision folded into an earlier instruction to keep announcements spaced.
+/// How a person counts arms without using graph indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchReference {
+    /// Starting at the leftmost arm, facing the direction of arrival.
+    Approach,
+    /// Clockwise from true north, when arrival has no horizontal bearing.
+    North,
+}
+
+/// One physically anchored choice. Ordinals are 1-based among usable arms
+/// of this kind (and, for a transfer, the announced exit floor), not edge IDs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BranchChoice {
+    pub reference: BranchReference,
+    #[serde(rename = "kind")]
+    pub arm_kind: EdgeKind,
+    pub ordinal: usize,
+    pub count: usize,
+    /// This arm is the unique, perceptibly most forward continuation.
+    pub forward: bool,
+    /// A distinct outgoing choice points toward the approach, not straight ahead.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub backward: bool,
+    /// An actual recrossing of the incoming physical arm, not a near-180° bend.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub turn_back: bool,
+    /// Resolve coincident entrance bearings at the visible separation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared_mouth: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Anchor of a separately replayable action presented within one utterance.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuidanceAnchor {
+    pub position: Position,
+    pub level: i32,
+    pub bearing_before: f64,
+    pub bearing_after: f64,
+}
+
+/// A decision folded into one explicitly ordered, spoken sequence.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ManeuverAction {
     pub kind: ManeuverType,
@@ -235,6 +280,10 @@ pub struct ManeuverAction {
     pub way_name: Option<String>,
     #[serde(default)]
     pub landmark: Option<ManeuverLandmark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<BranchChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<GuidanceAnchor>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -268,6 +317,11 @@ pub struct Maneuver {
     pub leads_to_arrival: bool,
     #[serde(default)]
     pub following_actions: Vec<ManeuverAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<BranchChoice>,
+    /// Newly generated utterances use branch decisions and measured intervals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance_level: Option<i32>,
     pub instruction: String,
 }
 
