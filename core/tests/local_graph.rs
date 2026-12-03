@@ -7,7 +7,7 @@ use std::{
 use wayfind_core::{Endpoint, ManeuverType, Mode, Navigator, RouteRequest, Router};
 
 #[test]
-fn local_graph_guidance_spacing_count_and_distances() {
+fn local_graph_guidance_anchors_and_distances() {
     let (Ok(path), Ok(origin), Ok(destinations)) = (
         std::env::var("WAYFIND_GRAPH_FILE"),
         std::env::var("WAYFIND_SAMPLE_ORIGIN"),
@@ -55,13 +55,11 @@ fn local_graph_guidance_spacing_count_and_distances() {
             assert!(!m.instruction.contains(" 0 米"));
         }
         for pair in route.maneuvers.windows(2) {
-            assert!(
-                !matches!(
-                    pair[0].kind,
-                    ManeuverType::Depart | ManeuverType::Turn | ManeuverType::Continue
-                ) || !matches!(pair[1].kind, ManeuverType::Turn | ManeuverType::Continue)
-                    || pair[1].offset_m - pair[0].offset_m >= 10.0
-            );
+            let a = &pair[0];
+            assert!((a.distance_to_next_m - (pair[1].offset_m - a.offset_m)).abs() < 1e-5);
+            assert!(a.following_actions.iter().all(|s| {
+                s.offset_m >= a.offset_m && s.offset_m <= pair[1].offset_m && s.anchor.is_some()
+            }));
         }
         assert!(Navigator::new(route).is_ok());
     }

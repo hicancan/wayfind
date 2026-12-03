@@ -184,16 +184,23 @@ impl Navigator {
         // Don't declare arrival on the wrong side of a coincident room
         // threshold, before its action is announced. Old serialized routes
         // retain their previous matching behavior.
-        let ready = if decision_plan {
-            remaining <= 0.5
-                && self.route.maneuvers.iter().enumerate().all(|(i, m)| {
-                    m.kind != ManeuverType::Door
-                        || (self.route.distance_m - m.offset_m > 5.0)
-                        || self.announced[i] & 4 != 0
-                })
-        } else {
-            !indoor_arrival || remaining <= 12.0
-        };
+        let ready = (!indoor_arrival || remaining <= 12.0)
+            && (!decision_plan
+                || self.route.maneuvers.iter().enumerate().all(|(i, m)| {
+                    let decision = m.choice.is_some()
+                        || !m.following_actions.is_empty()
+                        || !matches!(m.kind, ManeuverType::Depart | ManeuverType::Arrive);
+                    let final_threshold =
+                        m.kind == ManeuverType::Door && self.route.distance_m - m.offset_m <= 5.0;
+                    let passed = m
+                        .following_actions
+                        .last()
+                        .map_or(m.offset_m, |a| a.offset_m)
+                        + 0.5
+                        < self.progress;
+                    (!decision || (!final_threshold && passed) || self.announced[i] & 4 != 0)
+                        && (!final_threshold || self.progress + 0.5 >= m.offset_m)
+                }));
         if end_level == level
             && ready
             && geo::haversine(position, end_position) <= if indoor_arrival { 4.0 } else { 15.0 }
@@ -427,11 +434,34 @@ impl Navigator {
             if distance > lead {
                 break;
             }
-            let text = if (index == 0 && maneuver.offset_m == 0.0) || distance <= 0.5 {
+            let mut text = if (index == 0 && maneuver.offset_m == 0.0) || distance <= 0.5 {
                 maneuver.instruction.clone()
             } else {
                 instructions::chinese_advance(maneuver, distance)
             };
+            // "Depart" is initialization; if we are already at a door or
+            // boarding a transfer, the first utterance states that decision.
+            if index == 0
+                && distance <= 0.5
+                && parent.choice.is_none()
+                && parent.following_actions.is_empty()
+            {
+                let first = &self.route.maneuvers[1];
+                if first.offset_m <= 1e-6
+                    && first.guidance_level == Some(self.level)
+                    && matches!(
+                        first.kind,
+                        ManeuverType::Door
+                            | ManeuverType::Stairs
+                            | ManeuverType::Lift
+                            | ManeuverType::ModeChange
+                    )
+                {
+                    text.push('，');
+                    text.push_str(&first.instruction);
+                    self.announced[1] = 7;
+                }
+            }
             self.announced[index] = 7;
             self.last_prompt_progress = Some(self.progress);
             prompts.push(VoicePrompt {

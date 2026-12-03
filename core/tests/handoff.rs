@@ -215,7 +215,7 @@ fn exact_reachable_door_takes_precedence_over_an_approach() {
 }
 
 #[test]
-fn low_net_short_corridor_folds_but_genuine_right_left_sequence_survives() {
+fn even_strong_unbranched_corridor_bends_keep_geometry_without_spurious_turns() {
     let positions = |strong| {
         let (x, y) = if strong { (20., 5.) } else { (20., 1.) };
         [(0., 0.), (20., 0.), (x, y), (50., y)]
@@ -240,7 +240,7 @@ fn low_net_short_corridor_folds_but_genuine_right_left_sequence_survives() {
                         .count()
             })
             .sum::<usize>();
-        assert_eq!(turns, if strong { 2 } else { 0 });
+        assert_eq!(turns, 0);
         assert_eq!(r.geometry.len(), 4);
     }
 }

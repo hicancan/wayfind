@@ -1,311 +1,271 @@
 use super::*;
-use crate::{testutil::*, Landmark};
+use crate::{testutil::*, BranchReference, EdgeKind, Landmark, Mode, Navigator};
 
-fn with_landmark(x: f64, y: f64) -> Route {
-    let mut d = data(
-        &[(0.0, 0.0), (100.0, 0.0), (100.0, -100.0)],
-        &[(0, 1, 100.0, 3, -1), (1, 2, 100.0, 3, -1)],
-    );
-    d.landmarks.push(Landmark {
-        name: "甲广场".into(),
-        at: p(x, y),
-    });
-    one(
-        &Graph::from_data(d).unwrap(),
-        &request(target("start"), target("end")),
-    )
+fn arrows(route: &Route) -> impl Iterator<Item = &BranchChoice> {
+    route.maneuvers.iter().flat_map(|m| {
+        m.choice
+            .iter()
+            .chain(m.following_actions.iter().filter_map(|a| a.choice.as_ref()))
+    })
 }
 
 #[test]
-fn landmark_ahead_passed_and_beside_use_the_incoming_direction() {
-    for (x, y, relation, text) in [
-        (120.0, 0.0, LandmarkRelation::Ahead, "在甲广场前右转"),
-        (80.0, 0.0, LandmarkRelation::Passed, "过甲广场后右转"),
-        (100.0, 20.0, LandmarkRelation::South, "在甲广场南侧右转"),
-        (100.0, -20.0, LandmarkRelation::North, "在甲广场北侧右转"),
-    ] {
-        let r = with_landmark(x, y);
-        let m = &r.maneuvers[1];
-        assert_eq!(m.landmark.as_ref().unwrap().relation, relation);
-        assert!(m.instruction.starts_with(text), "{}", m.instruction);
-        assert!(m.instruction.contains(" 米"));
-        assert_eq!(m.landmark.as_ref().unwrap().at, p(x, y));
-        assert!(r.maneuvers[0].landmark.is_none());
-        assert!(r.maneuvers.last().unwrap().landmark.is_none());
-    }
-    // Rotating the approach north changes ahead/passed but not map sides.
-    let mut d = data(
-        &[(0.0, 0.0), (0.0, 100.0), (100.0, 100.0)],
-        &[(0, 1, 100.0, 3, -1), (1, 2, 100.0, 3, -1)],
+fn strong_wiggles_and_changes_of_road_name_without_a_fork_do_not_speak() {
+    let g = graph(
+        &[(0., 0.), (30., 0.), (3., 1.), (3., -8.), (20., 9.)],
+        &[
+            (0, 1, 30., 3, 0),
+            (1, 2, 27., 3, 0),
+            (2, 3, 9., 3, 1),
+            (3, 4, 24., 3, -1),
+        ],
     );
-    d.landmarks.push(Landmark {
-        name: "甲广场".into(),
-        at: p(-20.0, 100.0),
-    });
-    let g = Graph::from_data(d).unwrap();
     let r = one(&g, &request(target("start"), target("end")));
-    assert!(r.maneuvers[1].instruction.starts_with("在甲广场东侧右转"));
+    assert_eq!(r.maneuvers.len(), 2);
+    assert_eq!(r.geometry.len(), 5);
+    close(r.maneuvers[0].distance_to_next_m, 90.0, 1e-6);
+    assert!(r.maneuvers[0].instruction.contains("90 米"));
+    assert_eq!(arrows(&r).count(), 0);
+}
+
+#[test]
+fn symmetric_fork_ordinals_and_approach_are_permutation_independent() {
+    let mut d = data(
+        &[(0., 0.), (20., 0.), (32., 12.), (32., -12.)],
+        &[(0, 1, 20., 3, -1), (1, 2, 17., 3, -1), (1, 3, 17., 3, -1)],
+    );
+    d.targets.insert("left".to_string(), vec![2]);
+    for _ in 0..2 {
+        let g = Graph::from_data(d.clone()).unwrap();
+        for (goal, order) in [("left", 1), ("end", 2)] {
+            let r = one(&g, &request(target("start"), target(goal)));
+            let a = arrows(&r).next().unwrap();
+            assert_eq!(a.reference, BranchReference::Approach);
+            assert_eq!((a.ordinal, a.count, a.forward), (order, 2, false));
+            assert!(r.maneuvers[1]
+                .instruction
+                .contains(&format!("从左数第{order}条支路")));
+            assert_eq!(r.maneuvers[1].position, p(20., 0.));
+            close(r.maneuvers[1].offset_m, 20.0, 1e-6);
+        }
+        d.edges.reverse();
+        d.shapes.reverse();
+    }
+}
+
+#[test]
+fn a_distinct_arm_toward_the_approach_is_not_an_instruction_to_make_a_uturn() {
+    let g = graph(
+        &[(0., 0.), (20., 0.), (40., 0.), (2., 1.)],
+        &[(0, 1, 20., 3, -1), (1, 2, 20., 3, -1), (1, 3, 18., 3, -1)],
+    );
+    let r = one(&g, &request(target("start"), target("end")));
+    let m = &r.maneuvers[1];
+    let c = m.choice.as_ref().unwrap();
+    assert!(c.backward && !c.turn_back && !c.forward);
+    assert!(m.instruction.contains("靠来路方向") && !m.instruction.contains("掉头"));
+    assert!(!matches!(
+        m.modifier,
+        Modifier::SharpLeft | Modifier::SharpRight
+    ));
+
+    let recross = topology::choose(&g, 1, Some(0), 0, Mode::Walk, false, Some(90.), 0);
+    assert!(recross.choice.unwrap().turn_back);
+}
+
+#[test]
+fn only_currently_legal_arms_count_as_horizontal_choices() {
+    let d = data(
+        &[(0., 0.), (20., 0.), (20., -10.), (40., 0.)],
+        &[(0, 1, 20., 3, -1), (1, 2, 10., 1, -1), (1, 3, 20., 3, -1)],
+    );
+    let g = Graph::from_data(d).unwrap();
+    let mut req = request(target("start"), target("end"));
+    assert!(arrows(&one(&g, &req)).next().unwrap().forward);
+    req.mode = Mode::Bike;
+    assert_eq!(arrows(&one(&g, &req)).count(), 0);
+}
+
+#[test]
+fn zero_width_terminal_noise_never_hides_a_real_door_target_or_continuation() {
+    let d = data(
+        &[(0., 0.), (20., 0.), (20., -0.04), (40., 0.)],
+        &[(0, 1, 20., 3, -1), (1, 2, 0.04, 3, -1), (1, 3, 20., 3, -1)],
+    );
+    let req = request(target("start"), target("end"));
     assert_eq!(
-        instructions::chinese_advance(&r.maneuvers[1], 100.0),
-        "100 米后在甲广场东侧右转"
+        arrows(&one(&Graph::from_data(d.clone()).unwrap(), &req)).count(),
+        0
     );
-    let r = one(&g, &request(target("end"), target("start")));
-    assert!(r.maneuvers[1].instruction.starts_with("在甲广场前左转"));
+    let mut branded = d.clone();
+    branded.targets.insert("target".into(), vec![2]);
+    assert_eq!(
+        arrows(&one(&Graph::from_data(branded).unwrap(), &req)).count(),
+        1
+    );
+    let mut junction = d.clone();
+    junction.nodes.push(node(20., -10.));
+    junction.edges.push((2, 4, 10., 3, -1, EdgeKind::Path));
+    junction.shapes.push(vec![]);
+    assert_eq!(
+        arrows(&one(&Graph::from_data(junction).unwrap(), &req)).count(),
+        1
+    );
+    let mut door = d;
+    door.edges[1].5 = EdgeKind::Door;
+    door.targets.insert("room".into(), vec![2]);
+    let room = one(
+        &Graph::from_data(door).unwrap(),
+        &request(target("start"), target("room")),
+    );
+    assert!(room.maneuvers.iter().any(|m| m.kind == ManeuverType::Door));
 }
 
 #[test]
-fn landmarks_respect_radius_nearest_and_fuller_name_ties() {
-    assert!(with_landmark(135.1, 0.0).maneuvers[1].landmark.is_none());
-    assert!(with_landmark(134.9, 0.0).maneuvers[1].landmark.is_some());
+fn exact_duplicates_are_one_spur_but_shared_mouth_with_visible_split_stays_two() {
     let mut d = data(
-        &[(0.0, 0.0), (100.0, 0.0), (100.0, -100.0)],
-        &[(0, 1, 100.0, 3, -1), (1, 2, 100.0, 3, -1)],
+        &[(0., 0.), (20., 0.), (40., 0.)],
+        &[(0, 1, 20., 3, -1), (1, 2, 20., 3, -1), (1, 2, 22., 3, -1)],
     );
-    d.landmarks = vec![
-        Landmark {
-            name: "甲".into(),
-            at: p(110.0, 0.0),
-        },
-        Landmark {
-            name: "甲广场".into(),
-            at: p(110.0, 0.0),
-        },
-        Landmark {
-            name: "乙广场的很长名字".into(),
-            at: p(120.0, 0.0),
-        },
-    ];
-    let r = one(
-        &Graph::from_data(d.clone()).unwrap(),
-        &request(target("start"), target("end")),
+    let req = request(target("start"), target("end"));
+    assert_eq!(
+        arrows(&one(&Graph::from_data(d.clone()).unwrap(), &req)).count(),
+        0
     );
-    assert_eq!(r.maneuvers[1].landmark.as_ref().unwrap().name, "甲广场");
-    d.landmarks.reverse();
-    let r2 = one(
-        &Graph::from_data(d).unwrap(),
-        &request(target("start"), target("end")),
-    );
-    assert_eq!(r.maneuvers[1].instruction, r2.maneuvers[1].instruction);
+    d.shapes[2] = vec![p(24., 0.), p(30., 2.)];
+    let r = one(&Graph::from_data(d).unwrap(), &req);
+    let c = arrows(&r).next().unwrap();
+    assert!(!c.forward && c.shared_mouth);
+    assert_eq!(c.count, 2);
+    assert!(r.maneuvers[1].instruction.contains("按分开后的方位"));
 }
 
 #[test]
-fn departure_names_origin_and_arrival_names_destination_and_connector_side() {
-    for (y, side) in [(20.0, Modifier::Left), (-20.0, Modifier::Right)] {
-        let mut d = data(
-            &[(0.0, 0.0), (100.0, 0.0), (100.0, y)],
-            &[(0, 1, 100.0, 3, 0), (1, 2, 20.0, 11, -1)],
+fn reconverging_named_subarcs_are_one_lane_only_without_a_feature_or_separation() {
+    let d = data(
+        &[(0., 0.), (20., 0.), (24., 0.015), (28., 0.), (40., 0.)],
+        &[
+            (0, 1, 20., 3, 0),
+            (1, 2, 4., 3, 0),
+            (2, 3, 4., 3, 0),
+            (1, 3, 8., 3, 0),
+            (3, 4, 12., 3, 0),
+        ],
+    );
+    let req = request(target("start"), target("end"));
+    assert_eq!(
+        arrows(&one(&Graph::from_data(d.clone()).unwrap(), &req)).count(),
+        0
+    );
+    for edit in [
+        |d: &mut crate::GraphData| {
+            d.targets.insert("other".into(), vec![2]);
+        },
+        |d: &mut crate::GraphData| {
+            d.nodes[2].1 = p(0.0, 0.3)[1];
+        },
+        |d: &mut crate::GraphData| {
+            d.nodes[2].3 = 0.15;
+        },
+        |d: &mut crate::GraphData| {
+            d.edges[2].3 = 1;
+        },
+        |d: &mut crate::GraphData| {
+            d.edges[2].5 = EdgeKind::Door;
+        },
+    ] {
+        let mut altered = d.clone();
+        edit(&mut altered);
+        assert_ne!(
+            arrows(&one(&Graph::from_data(altered).unwrap(), &req)).count(),
+            0
         );
-        d.landmarks = vec![
-            Landmark {
-                name: "start".into(),
-                at: p(0.0, 0.0),
-            },
-            Landmark {
-                name: "end".into(),
-                at: p(100.0, y),
-            },
-        ];
-        let g = Graph::from_data(d).unwrap();
-        let r = one(&g, &request(target("start"), target("end")));
-        assert_eq!(r.maneuvers[0].target_id.as_deref(), Some("start"));
-        assert!(r.maneuvers[0]
-            .instruction
-            .starts_with("从start出发，沿甲路向东走"));
-        let last = r.maneuvers.last().unwrap();
-        assert_eq!(last.target_id.as_deref(), Some("end"));
-        assert_eq!(last.modifier, side);
-        assert!(last.instruction.starts_with("到达end，入口在您的"));
-        assert!(r.maneuvers[0].landmark.is_none() && last.landmark.is_none());
-        let position_route = one(&g, &request(position(0.0, 0.0), position(100.0, y)));
-        assert!(position_route.maneuvers[0]
-            .instruction
-            .starts_with("出发，"));
     }
 }
 
 #[test]
-fn opposite_tiny_jogs_cancel_without_losing_the_path_or_distances() {
-    for gap in [4.0, 7.9, 20.0] {
-        let g = graph(
-            &[(0.0, 0.0), (100.0, 0.0), (100.0, gap), (200.0, gap)],
-            &[
-                (0, 1, 100.0, 3, -1),
-                (1, 2, gap, 3, -1),
-                (2, 3, 100.0, 3, -1),
-            ],
-        );
-        let r = one(&g, &request(target("start"), target("end")));
-        assert_eq!(r.maneuvers.len(), 2, "gap {gap}");
-        assert_eq!(r.geometry.len(), 4);
-        close(r.distance_m, 200.0 + gap, 1e-6);
-        close(r.maneuvers[0].distance_to_next_m, r.distance_m, 1e-6);
-    }
-}
-
-#[test]
-fn cancelling_jog_with_residual_angle_becomes_one_slight_turn() {
-    for residual in [25.0_f64, 30.0, 35.0] {
-        let a = residual.to_radians();
-        let g = graph(
-            &[
-                (0.0, 0.0),
-                (100.0, 0.0),
-                (100.0, 7.0),
-                (100.0 + 100.0 * a.cos(), 7.0 + 100.0 * a.sin()),
-            ],
-            &[
-                (0, 1, 100.0, 3, -1),
-                (1, 2, 7.0, 3, -1),
-                (2, 3, 100.0, 3, -1),
-            ],
-        );
-        let r = one(&g, &request(target("start"), target("end")));
-        assert_eq!(r.maneuvers.len(), 3);
-        assert_eq!(r.maneuvers[1].modifier, Modifier::SlightLeft);
-    }
-}
-
-#[test]
-fn folded_turn_retains_its_landmark_and_excludes_the_departure_target() {
+fn forward_runs_are_one_instruction_with_each_real_junction_anchored() {
     let mut d = data(
-        &[(0.0, 0.0), (5.0, 0.0), (5.0, -100.0)],
-        &[(0, 1, 5.0, 11, -1), (1, 2, 100.0, 3, 0)],
+        &[
+            (0., 0.),
+            (50., 0.),
+            (90., 0.),
+            (150., 0.),
+            (180., 0.),
+            (50., -10.),
+            (90., -10.),
+            (150., -10.),
+        ],
+        &[
+            (0, 1, 50., 3, -1),
+            (1, 2, 40., 3, -1),
+            (2, 3, 60., 3, -1),
+            (3, 4, 30., 3, -1),
+            (1, 5, 10., 3, -1),
+            (2, 6, 10., 3, -1),
+            (3, 7, 10., 3, -1),
+        ],
     );
-    d.landmarks = vec![
-        Landmark {
-            name: "start".into(),
-            at: p(5.0, -1.0),
-        },
-        Landmark {
-            name: "甲广场".into(),
-            at: p(5.0, 10.0),
-        },
-    ];
+    d.targets.insert("end".into(), vec![4]);
     let r = one(
         &Graph::from_data(d).unwrap(),
         &request(target("start"), target("end")),
     );
     assert_eq!(r.maneuvers.len(), 2);
-    let action = &r.maneuvers[0].following_actions[0];
-    assert_eq!(action.landmark.as_ref().unwrap().name, "甲广场");
-    assert_eq!(action.way_name.as_deref(), Some("甲路"));
-    assert!(r.maneuvers[0]
-        .instruction
-        .contains("在甲广场南侧右转进入甲路"));
-    assert!(r.maneuvers[0].landmark.is_none());
-}
-
-#[test]
-fn named_or_long_crossings_and_non_cancelling_turns_are_retained() {
-    for (gap, name) in [(30.0, -1), (20.0, 0)] {
-        let g = graph(
-            &[(0.0, 0.0), (100.0, 0.0), (100.0, gap), (200.0, gap)],
-            &[
-                (0, 1, 100.0, 3, -1),
-                (1, 2, gap, 3, name),
-                (2, 3, 100.0, 3, -1),
-            ],
-        );
-        assert_eq!(
-            one(&g, &request(target("start"), target("end")))
-                .maneuvers
-                .len(),
-            4
-        );
-    }
-    let g = graph(
-        &[(0.0, 0.0), (100.0, 0.0), (100.0, -5.0), (0.0, -5.0)],
-        &[
-            (0, 1, 100.0, 3, -1),
-            (1, 2, 5.0, 3, -1),
-            (2, 3, 100.0, 3, -1),
-        ],
-    );
-    let r = one(&g, &request(target("start"), target("end")));
-    assert_eq!(r.maneuvers.len(), 3);
-    assert_eq!(r.maneuvers[1].modifier, Modifier::Right);
+    assert!(r.maneuvers[0].instruction.contains("连续3个岔口"));
     assert_eq!(
-        r.maneuvers[1].following_actions[0].modifier,
-        Modifier::Right
-    );
-    assert!(r.maneuvers[1].instruction.contains("米后右转"));
-}
-
-#[test]
-fn entrance_spurs_and_short_joins_use_sixty_degree_threshold() {
-    for (angle, retained) in [
-        (30.0_f64, false),
-        (59.0, false),
-        (60.0, true),
-        (61.0, true),
-        (90.0, true),
-    ] {
-        for flags in [3, 11] {
-            let a = (90.0 + angle).to_radians();
-            let mut d = data(
-                &[
-                    (0.0, 0.0),
-                    (100.0, 0.0),
-                    (100.0 + 100.0 * a.sin(), 100.0 * a.cos()),
-                ],
-                &[(0, 1, 100.0, 3, 0), (1, 2, 100.0, 3, 0)],
-            );
-            d.nodes.push(node(100.0, 4.0));
-            d.edges.push((
-                1,
-                3,
-                if flags == 11 { 100.0 } else { 4.0 },
-                flags,
-                -1,
-                crate::EdgeKind::Path,
-            ));
-            d.shapes.push(vec![]);
-            let r = one(
-                &Graph::from_data(d).unwrap(),
-                &request(target("start"), target("end")),
-            );
-            assert_eq!(
-                r.maneuvers.iter().any(|m| m.kind == ManeuverType::Turn),
-                retained
-            );
-        }
-    }
-}
-
-#[test]
-fn close_stairs_and_turns_are_spoken_together_and_never_lost() {
-    for initial_steps in [false, true] {
-        let g = graph(
-            &[(0.0, 0.0), (100.0, 0.0), (100.0, -5.0), (100.0, -105.0)],
-            &[
-                (0, 1, 100.0, if initial_steps { 5 } else { 3 }, -1),
-                (1, 2, 5.0, 3, -1),
-                (2, 3, 100.0, 5, -1),
-            ],
-        );
-        let r = one(&g, &request(target("start"), target("end")));
-        for pair in r.maneuvers.windows(2) {
-            assert!(
-                pair[1].kind == ManeuverType::Arrive || pair[1].offset_m - pair[0].offset_m >= 10.0
-            );
-        }
-        let m = r
-            .maneuvers
-            .iter()
-            .find(|m| m.kind == ManeuverType::Turn)
-            .unwrap();
-        assert!(m
+        r.maneuvers[0]
             .following_actions
             .iter()
-            .any(|a| a.kind == ManeuverType::Stairs));
-        assert!(m.instruction.contains("走楼梯"));
-        assert!(instructions::chinese_advance(m, 5.0).contains("走楼梯"));
-        if initial_steps {
-            assert!(r.maneuvers[0].instruction.contains("走楼梯"));
-            assert!(!r.maneuvers[0].instruction.contains("前行 10 米后走楼梯"));
-        }
-        assert!(crate::Navigator::new(r).is_ok());
+            .map(|a| a.offset_m)
+            .collect::<Vec<_>>(),
+        vec![50., 90., 150.]
+    );
+    let mut nav = Navigator::new(r).unwrap();
+    let mut voices = vec![];
+    for x in 0..=180 {
+        let [lon, lat] = p(x as f64, 0.0);
+        voices.extend(
+            nav.update(lon, lat, 0, 0.1, Some(90.), x as f64 * 800.)
+                .unwrap()
+                .voice_prompts,
+        );
     }
+    assert_eq!(voices.len(), 2);
+    assert!(voices[0].text.contains("连续3个岔口"));
+    assert_eq!(voices[1].stage, crate::PromptStage::Arrive);
+}
+
+#[test]
+fn a_true_fork_can_name_a_landmark_but_not_an_unbranched_bend() {
+    let mut d = data(
+        &[(0., 0.), (100., 0.), (100., -100.), (200., 0.)],
+        &[
+            (0, 1, 100., 3, -1),
+            (1, 2, 100., 3, -1),
+            (1, 3, 100., 3, -1),
+        ],
+    );
+    d.targets.insert("end".into(), vec![2]);
+    d.landmarks = vec![
+        Landmark {
+            name: "甲".into(),
+            at: p(100., 10.),
+        },
+        Landmark {
+            name: "甲广场".into(),
+            at: p(100., 10.),
+        },
+    ];
+    let req = request(target("start"), target("end"));
+    let r = one(&Graph::from_data(d.clone()).unwrap(), &req);
+    assert!(r.maneuvers[1].instruction.contains("在甲广场南侧"));
+    assert!(r.maneuvers[1].landmark.is_some());
+    d.edges.pop();
+    d.shapes.pop();
+    let r = one(&Graph::from_data(d).unwrap(), &req);
+    assert_eq!(r.maneuvers.len(), 2);
+    assert!(r.maneuvers.iter().all(|m| m.landmark.is_none()));
 }
 
 #[test]
@@ -313,7 +273,5 @@ fn zero_length_trip_has_no_zero_metre_instruction() {
     let g = line();
     let r = one(&g, &request(target("start"), target("start")));
     assert_eq!(r.distance_m, 0.0);
-    for m in r.maneuvers {
-        assert!(!m.instruction.contains("0 米"));
-    }
+    assert!(r.maneuvers.iter().all(|m| !m.instruction.contains("0 米")));
 }

@@ -265,54 +265,20 @@ fn alternatives_diversity_limit_and_unpenalized_duration() {
 }
 
 #[test]
-fn actual_geometry_left_right_sharp_and_slight() {
-    for (after, expected) in [
-        (60.0_f64, Modifier::SlightLeft),
-        (0.0, Modifier::Left),
-        (300.0, Modifier::SharpLeft),
-        (120.0, Modifier::SlightRight),
-        (180.0, Modifier::Right),
-        (240.0, Modifier::SharpRight),
-    ] {
-        let a = after.to_radians();
-        let g = graph(
-            &[
-                (0.0, 0.0),
-                (100.0, 0.0),
-                (100.0 + 100.0 * a.sin(), 100.0 * a.cos()),
-            ],
-            &[(0, 1, 100.0, 3, 0), (1, 2, 100.0, 3, 0)],
-        );
-        let route = one(&g, &request(target("start"), target("end")));
-        assert_eq!(route.maneuvers[1].kind, ManeuverType::Turn);
-        assert_eq!(route.maneuvers[1].modifier, expected);
-        close(route.maneuvers[1].distance_to_next_m, 100.0, 0.001);
-    }
-}
-
-#[test]
-fn straight_suppression_name_change_and_ambiguous_fork() {
-    let nodes = [(0.0, 0.0), (100.0, 0.0), (200.0, 0.0)];
-    let mut d = data(&nodes, &[(0, 1, 100.0, 3, 0), (1, 2, 100.0, 3, 0)]);
+fn true_fork_is_a_decision_and_route_cost_is_unchanged() {
+    let mut d = data(
+        &[(0., 0.), (100., 0.), (100., 100.), (200., 0.)],
+        &[(0, 1, 100., 3, 0), (1, 2, 100., 3, 1), (1, 3, 100., 3, 0)],
+    );
+    d.targets.insert("end".into(), vec![2]);
     let r = request(target("start"), target("end"));
-    assert_eq!(
-        one(&Graph::from_data(d.clone()).unwrap(), &r)
-            .maneuvers
-            .len(),
-        2
-    );
-    d.edges[1].4 = 1;
-    let route = one(&Graph::from_data(d.clone()).unwrap(), &r);
-    assert_eq!(route.maneuvers[1].kind, ManeuverType::Continue);
-    assert_eq!(route.maneuvers[1].way_name.as_deref(), Some("乙路"));
-    d.edges[1].4 = 0;
-    d.nodes.push(node(200.0, 30.0));
-    d.edges.push((1, 3, 110.0, 3, 0, crate::EdgeKind::Path));
-    d.shapes.push(vec![]);
-    assert_eq!(
-        one(&Graph::from_data(d.clone()).unwrap(), &r).maneuvers[1].kind,
-        ManeuverType::Continue
-    );
-    d.nodes[3] = node(100.0, 100.0);
-    assert_eq!(one(&Graph::from_data(d).unwrap(), &r).maneuvers.len(), 2);
+    let fork = one(&Graph::from_data(d.clone()).unwrap(), &r);
+    assert_eq!(fork.maneuvers[1].kind, ManeuverType::Turn);
+    assert_eq!(fork.maneuvers[1].choice.as_ref().unwrap().ordinal, 1);
+    d.edges.pop();
+    d.shapes.pop();
+    let forced = one(&Graph::from_data(d).unwrap(), &r);
+    assert_eq!(forced.maneuvers.len(), 2);
+    assert_eq!(fork.geometry, forced.geometry);
+    assert_eq!(fork.duration_s, forced.duration_s);
 }

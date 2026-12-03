@@ -181,7 +181,21 @@ fn multi_door_room_uses_best_entrance_and_does_not_arrive_on_another_floor() {
             .unwrap()
             .arrived
     );
-    let arrive = nav.update(0.0003, 0.0, 2, 1.0, None, 51_000.0).unwrap();
+    // The same-XY room threshold must be announced before arrival.
+    let mut door = false;
+    for time in [51_000.0, 52_000.0, 53_000.0] {
+        let update = nav.update(0.0003, 0.0, 2, 1.0, None, time).unwrap();
+        door |= update
+            .voice_prompts
+            .iter()
+            .any(|p| p.text.contains("穿过门"));
+        if door {
+            assert!(!update.arrived);
+            break;
+        }
+    }
+    assert!(door);
+    let arrive = nav.update(0.0003, 0.0, 2, 1.0, None, 54_000.0).unwrap();
     assert!(arrive.arrived);
     assert_eq!(arrive.matched_level, 2);
     assert!(arrive.voice_prompts[0].text.contains("阅读室"));

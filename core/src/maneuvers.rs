@@ -354,9 +354,18 @@ fn stair_runs(
         }
         let direction = first.to_level.cmp(&first.from_level);
         let building = &route.path[first.geometry_start].building;
+        let mode = route.mode_at_vertex(first.geometry_start);
+        let unambiguous_start = trail[i].start.zip(first.edge).is_some_and(|(node, id)| {
+            !graph.adjacency[node].iter().any(|&(to, other)| {
+                other != id
+                    && graph.edges[other].kind == EdgeKind::Stairs
+                    && graph.edges[other].usable(mode, request.avoid_steps)
+                    && graph.node_data[to].2.cmp(&first.from_level) == direction
+            })
+        });
         let mut level = first.to_level;
         let mut end = i + 1;
-        if route.path[first.geometry_end].building == *building {
+        if unambiguous_start && route.path[first.geometry_end].building == *building {
             while let Some(next) = route.segments.get(end).filter(|next| {
                 next.kind == EdgeKind::Stairs
                     && next.from_level == level

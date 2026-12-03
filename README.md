@@ -135,13 +135,27 @@ vertices are `{position, level, heightM, building?}`. Coincident landings on
 different floors are retained in both arrays. Route segments expose `kind`,
 `from_level` and `to_level`. Maneuvers include bearings, offsets, distance
 to the next maneuver and Chinese instructions for doors, floor changes, how
-to leave stairs or a lift, and which room has been reached. Turn bands are 15°/45°/135°, sampled over up to 10 m within each
-adjoining segment. Departure names its target and initial compass direction;
-arrival names its target and the entrance side, inferred from the final
-connector's bearing (or ahead when no side can be inferred). Turn/continue
-instructions include distance to the next decision; the final one says how far
-to arrival. Spoken distances round to 10 m below 100 m, otherwise 50 m, and
-never say zero metres. Exact distances remain in the numeric fields.
+to leave stairs or a lift, and which room has been reached.
+
+Guidance uses traversable graph choices, not changes in polyline angle.
+An unbranched section is one interval, even if it bends or changes road name.
+The current mode and stair preference determine the legal arms. Horizontal
+choices normally exclude the arm just used; doors and vertical transitions
+retain their own action and floor. If a route really retraces the incoming
+arm the instruction explicitly says so. A different arm facing back toward
+the approach is described as a branch, not a U-turn.
+
+A maneuver's optional `choice` describes the selected arm. Its 1-based ordinal
+and arm count apply to the requested kind and exit level. Arms are counted from
+left to right when facing the approach, or clockwise from true north when
+there is no horizontal approach. For shared entrances the ordering uses how
+the shapes separate farther on. Exact duplicate arms do not count twice.
+One named path recorded as both a full arc and several degree-two sub-arcs
+counts as a single physical arm only when it rejoins the same node, remains
+on the same access/level, matches in directed XY and elevation within 5 cm,
+and has no intermediate target, door or potential branch. A nontraversed
+untyped, unlabelled terminal stub under 0.10 m is not a physical decision.
+None of these rules remove graph edges, change costs or modify the route.
 
 `route.via` describes the route consistently across clients. Accumulated lengths
 include unnamed network segments. If a named way dominates, its name is used;
@@ -158,34 +172,29 @@ bearing; cardinal relations describe the path's side of the landmark (e.g.
 `east` renders “在甲广场东侧”). Depart/arrive never choose a landmark.
 `target_id` identifies a depart/arrive target, otherwise null.
 
-Opposite turns on joins of at most 8 m cancel into continuing along the route
-or a slight turn. Unnamed joins of up to 25 m between nearly parallel arms
-receive the same treatment. Entrance spurs and short joins do not trigger
-minor turns below 60°; genuine junctions retain their turns and forks.
-Ordinary outdoor maneuvers are spaced by 10 m. Indoor smoothing only folds a
-short, near-aligned pair on one uninterrupted same-floor corridor, with
-junction, door and accessibility boundaries preserved. At most one close
-decision is appended to an ordinary indoor instruction; unmerged decisions
-remain available. Consecutive same-direction stairs in one building can be
-announced as a single run to the final level without removing any landing,
-segment, or physical route cost. Arrival and typed actions can be closer. Close ordinary decisions that cannot cancel are retained in
-`following_actions` and spoken together. Outdoor turns can reference landmarks;
-a turn folded into departure excludes the origin from its landmark choices.
-`leads_to_arrival` marks the last instruction before arrival.
+A single spoken sequence may cover several close, ordered choices with an
+explicit travel distance between them. If the immediately following forks
+all have a unique clearly most-forward arm, it may give that same rule once
+with the exact junction count instead of repeating it. Every such action
+remains individually anchored with position, level, bearings and offset in
+`following_actions`, and is not spoken as a second independent prompt.
+Doors, cycle-to-walk handoffs, lifts and actual floor changes are explicit.
+Directly connected, unambiguous same-direction stair flights can share one
+instruction to the final landing without losing any travel segment or the
+cost of any floor. `leads_to_arrival` marks the last instruction before arrival.
 
 Navigation timestamps are monotonic, nonnegative safe-integer milliseconds;
 heading may be null and every fix must supply a signed integer level.
-Sessions match only that floor (or the appropriate transfer landing), constrain
-subsequent matching to a forward window and keep progress monotonic. They announce at 100 m
-(bike: 200 m), 30 m and near the maneuver, once per stage; missed stages are
-coalesced. Off-route means over `max(20, 2 × accuracy)` metres away for three
-consecutive fixes or eight seconds. Outdoor arrival latches within 15 m of the true destination. Indoors it
-requires the destination floor, a distance within 4 m and no more than
-12 m left along the route. ETA uses remaining planned segment times.
-The caller supplies floor fixes and reroutes if needed.
-Voice prompts use the same landmark and target semantics, e.g.
-“100 米后在甲广场东侧右转”, “前方右转”, and “已到达end附近，入口在您的左侧”. Ordinary voice prompts require at least 10 m of progress;
-floor and door actions can be closer.
+Sessions match that floor or a transfer landing, constrain subsequent
+matching, and keep progress monotonic. A generated decision sequence is
+spoken once, with a lead based on its length and travel mode, and ordered
+children are not repeated. Resuming in the middle of a sequence only announces
+its remaining choices. A same-offset initial door or transfer may be spoken
+with departure. Old serialized routes without decision fields remain accepted.
+Off-route means over `max(20, 2 × accuracy)` metres away for three fixes or eight
+seconds. Arrival requires the destination floor and nearby endpoint; a final
+room threshold is announced before marking arrival. ETA uses remaining
+planned segment times. The caller supplies floor fixes and reroutes as needed.
 
 On Windows use PowerShell 7, Rust stable with `wasm32-unknown-unknown`,
 `aarch64-linux-android` and `x86_64-linux-android`, wasm-pack, wasm-bindgen

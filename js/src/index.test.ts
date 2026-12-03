@@ -57,9 +57,9 @@ describe('real WASM typed API', () => {
       expect(route.distance_m).toBe(222);
       expect(route.duration_s).toBeCloseTo(177.6);
       expect(route.geometry).toEqual(graph.nodes.map(([lon, lat]) => [lon, lat]));
-      expect(route.maneuvers.map(m => m.type)).toEqual(['depart', 'turn', 'arrive']);
-      expect(route.maneuvers[1].modifier).toBe('left');
-      expect(route.maneuvers[1].instruction).toBe('左转进入乙路，前行 100 米到达');
+      expect(route.maneuvers.map(m => m.type)).toEqual(['depart', 'arrive']);
+      expect(route.maneuvers[0].instruction).toContain('222 米');
+      expect(route.maneuvers[0].choice).toBeUndefined();
       const nav = new Navigator(route);
       try {
         expect(nav.update(0, 0, 0, 5, null, 0).voice_prompts[0].stage).toBe('depart');
@@ -91,7 +91,10 @@ describe('real WASM typed API', () => {
         expect(() => nav.update(0.00005, 0, -1.5, 1, null, 0)).toThrow();
         expect(nav.update(0.00005, 0, -1, 1, null, 0).matched_level).toBe(-1);
         expect(nav.update(0.0002, 0, -1, 1, null, 30_000).arrived).toBe(false);
-        expect(nav.update(0.0002, 0, 1, 1, null, 60_000).arrived).toBe(true);
+        const atDoor = nav.update(0.0002, 0, 1, 1, null, 60_000);
+        expect(atDoor.arrived).toBe(false);
+        expect(atDoor.voice_prompts.some(v => v.text.includes('穿过门'))).toBe(true);
+        expect(nav.update(0.0002, 0, 1, 1, null, 61_000).arrived).toBe(true);
       } finally { nav.free(); }
     } finally { router.free(); }
   });
@@ -112,20 +115,29 @@ describe('real WASM typed API', () => {
     } finally { router.free(); }
   });
 
-  it('round-trips landmark semantics, target names and the voice text family through WASM', () => {
-    const router = new Router({ ...graph, landmarks: [{ name: '甲广场', at: [0.001, -0.0001] }] });
+  it('round-trips chosen branch, live landmark semantics and target names through WASM', () => {
+    const router = new Router({ ...graph,
+      nodes: [...graph.nodes, [0.002, 0, 0, 0]],
+      edges: [...graph.edges, [1, 3, 111, 3, 0, 'path']],
+      shapes: [...graph.shapes, []],
+      landmarks: [{ name: '甲广场', at: [0.001, -0.0001] }],
+    });
     try {
       const route = router.route(request).routes[0];
-      expect(route.maneuvers[0].instruction).toBe('从start出发，沿甲路向东走 100 米');
-      expect(route.maneuvers[1].landmark).toEqual({ name: '甲广场', at: [0.001, -0.0001], relation: 'north' });
-      expect(route.maneuvers[1].instruction).toBe('在甲广场北侧左转进入乙路，前行 100 米到达');
+      expect(route.maneuvers[0].instruction).toContain('从start出发');
+      const choice = route.maneuvers[1];
+      expect(choice.choice).toMatchObject({reference:'approach', ordinal:1, count:2, forward:false});
+      expect(choice.landmark).toEqual({ name: '甲广场', at: [0.001, -0.0001], relation: 'north' });
+      expect(choice.instruction).toContain('在甲广场北侧，从左数第1条支路');
       const nav = new Navigator(route);
       try {
-        expect(nav.update(0.00015, 0, 0, 1, null, 0).voice_prompts[0].stage).toBe('depart');
-        const advance = nav.update(0.0003, 0, 0, 1, null, 12_000).voice_prompts;
-        expect(advance[0].text).toBe('80 米后在甲广场北侧左转进入乙路');
-        const arrival = nav.update(0.001, 0.001, 0, 1, null, 200_000).voice_prompts;
-        expect(arrival[0].text).toBe('已到达end附近，入口在您的前方');
+        expect(nav.update(0, 0, 0, 1, null, 0).voice_prompts[0].stage).toBe('depart');
+        const advance = nav.update(0.00094, 0, 0, 1, null, 82_000).voice_prompts;
+        expect(advance).toHaveLength(1);
+        expect(advance[0].text).toContain(choice.instruction);
+        expect(nav.update(0.001, 0, 0, 1, null, 92_000).voice_prompts).toEqual([]);
+        expect(nav.update(0.001, 0.001, 0, 1, null, 200_000).voice_prompts[0].text)
+          .toBe('已到达end附近，入口在您的前方');
       } finally { nav.free(); }
     } finally { router.free(); }
   });
