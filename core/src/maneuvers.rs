@@ -234,7 +234,10 @@ pub(crate) fn generate(graph: &Graph, route: &Route, request: &RouteRequest) -> 
                             return false;
                         }
                         let edge = &graph.edges[*candidate];
-                        if edge.reaches_another_level() || !edge.usable(mode, request.avoid_steps) {
+                        if edge.reaches_another_level()
+                            || (route.path[index].level != 0 && edge.kind != EdgeKind::Path)
+                            || !edge.usable(mode, request.avoid_steps)
+                        {
                             return false;
                         }
                         let fraction = if edge.a == node { 0.0 } else { 1.0 };
@@ -247,16 +250,9 @@ pub(crate) fn generate(graph: &Graph, route: &Route, request: &RouteRequest) -> 
             })
         });
         let indoors = route.path[index].level != 0;
-        let significant_fork = indoors
-            && (ambiguous
-                || node.is_some_and(|n| {
-                    graph.adjacency[n].iter().any(|&(_, id)| {
-                        Some(id) != incoming.edge
-                            && Some(id) != outgoing.edge
-                            && graph.edges[id].kind != EdgeKind::Path
-                            && graph.edges[id].usable(mode, request.avoid_steps)
-                    })
-                }));
+        // A room door we pass without entering is not a same-corridor
+        // fork. Actual taken door/stair/lift edges are always independent.
+        let significant_fork = indoors && ambiguous;
         if significant_fork {
             protected.push(route.geometry_offsets_m[index]);
         }
@@ -270,7 +266,7 @@ pub(crate) fn generate(graph: &Graph, route: &Route, request: &RouteRequest) -> 
                 index,
                 outgoing.name.clone(),
             ));
-        } else if incoming.name != outgoing.name || ambiguous {
+        } else if (!indoors && incoming.name != outgoing.name) || ambiguous {
             result.push(make(
                 ManeuverType::Continue,
                 Modifier::Ahead,
@@ -325,11 +321,30 @@ pub(crate) fn generate(graph: &Graph, route: &Route, request: &RouteRequest) -> 
         result[index].leads_to_arrival = result
             .get(index + 1)
             .is_some_and(|m| m.kind == ManeuverType::Arrive);
-        if result[index].kind == ManeuverType::Turn && outdoor_at(route, result[index].offset_m) {
-            result[index].landmark = landmark(graph, &result[index], None);
+        let indoors = !outdoor_at(route, result[index].offset_m);
+        if result[index].kind == ManeuverType::Turn {
+            if !indoors {
+                result[index].landmark = landmark(graph, &result[index], None);
+            } else if let Some(next) = result.get(index + 1).filter(|next| {
+                next.kind == ManeuverType::Stairs
+                    && (0.0..=1.5).contains(&(next.offset_m - result[index].offset_m))
+                    && next.from_level
+                        == Some(route.path[vertex_at(route, result[index].offset_m)].level)
+            }) {
+                // The typed next route edge places the stair, not a nearby
+                // guess or the name of an unrelated floor; its own prompt remains.
+                result[index].landmark = Some(ManeuverLandmark {
+                    name: "楼梯口".into(),
+                    at: next.position,
+                    relation: LandmarkRelation::Ahead,
+                });
+            }
         }
-        result[index].instruction =
-            instructions::chinese(&result[index], route.mode_at(result[index].offset_m));
+        result[index].instruction = instructions::chinese_in_context(
+            &result[index],
+            route.mode_at(result[index].offset_m),
+            indoors,
+        );
     }
     result
 }
@@ -397,6 +412,25 @@ fn same_corridor(route: &Route, a: &Maneuver, b: &Maneuver) -> bool {
                 && stays(&route.path[s.geometry_start])
                 && stays(&route.path[s.geometry_end])
         })
+}
+
+fn corridor_offset_m(route: &Route, a: &Maneuver, b: &Maneuver) -> f64 {
+    // Suppress a small same-corridor wiggle, not a real perpendicular
+    // cross-corridor move with a misleadingly small net turn. Check every
+    // authored vertex between the two turns against the incoming bearing.
+    route
+        .geometry
+        .iter()
+        .zip(&route.geometry_offsets_m)
+        .filter(|(_, offset)| **offset >= a.offset_m - 1e-6 && **offset <= b.offset_m + 1e-6)
+        .map(|(&point, _)| {
+            geo::haversine(a.position, point)
+                * geo::angle(a.bearing_before, geo::bearing(a.position, point))
+                    .to_radians()
+                    .sin()
+                    .abs()
+        })
+        .fold(0.0, f64::max)
 }
 
 fn landmark(graph: &Graph, maneuver: &Maneuver, exclude: Option<&str>) -> Option<ManeuverLandmark> {
@@ -469,8 +503,9 @@ fn simplify(
         let bounded_indoor = !outside
             && gap <= 8.0
             && net.abs() < 25.0
-            && first.abs() < 65.0
-            && second.abs() < 65.0
+            && first.abs() < 105.0
+            && second.abs() < 105.0
+            && corridor_offset_m(route, a, b) <= 1.25
             && !protected.contains(&a.offset_m)
             && !protected.contains(&b.offset_m)
             && same_corridor(route, a, b);

@@ -217,7 +217,7 @@ fn exact_reachable_door_takes_precedence_over_an_approach() {
 #[test]
 fn low_net_short_corridor_folds_but_genuine_right_left_sequence_survives() {
     let positions = |strong| {
-        let (x, y) = if strong { (20., 5.) } else { (25., 3.) };
+        let (x, y) = if strong { (20., 5.) } else { (20., 1.) };
         [(0., 0.), (20., 0.), (x, y), (50., y)]
             .map(|(x, y)| json!([x / 111_195., y / 111_195., 1, 0, "hall"]))
     };

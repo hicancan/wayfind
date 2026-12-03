@@ -77,7 +77,8 @@ fn label(m: &Maneuver) -> Option<&str> {
 fn mode_change(m: &Maneuver) -> String {
     let entrance = match label(m) {
         Some(name) if name.ends_with('楼') => format!("{name}门"),
-        Some(name) if name.ends_with('馆') || name.ends_with("中心") || name.ends_with("大厦") => {
+        Some(name) if name.ends_with('馆') || name.ends_with("中心") || name.ends_with("大厦") =>
+        {
             format!("{name}入口")
         }
         Some(name) => format!("{name}楼门"),
@@ -150,6 +151,10 @@ fn threshold_action(m: &Maneuver) -> String {
     }
 }
 pub fn chinese(m: &Maneuver, mode: Mode) -> String {
+    chinese_in_context(m, mode, false)
+}
+
+pub(crate) fn chinese_in_context(m: &Maneuver, mode: Mode, indoors: bool) -> String {
     if m.kind == ManeuverType::Arrive {
         return arrival(m, false);
     }
@@ -168,9 +173,16 @@ pub fn chinese(m: &Maneuver, mode: Mode) -> String {
             format!("{from}，{along}向{}", direction(m.bearing_after))
         }
         ManeuverType::Turn => turn_action(m.modifier, m.way_name.as_deref(), m.landmark.as_ref()),
-        ManeuverType::Continue => name.map_or("沿路直行".into(), |n| {
-            format!("沿{n}向{}", direction(m.bearing_after))
-        }),
+        ManeuverType::Continue => name.map_or_else(
+            || {
+                if indoors {
+                    "沿走廊直行".into()
+                } else {
+                    "沿路直行".into()
+                }
+            },
+            |n| format!("沿{n}向{}", direction(m.bearing_after)),
+        ),
         ManeuverType::Stairs
         | ManeuverType::Lift
         | ManeuverType::Door
@@ -193,6 +205,8 @@ pub fn chinese(m: &Maneuver, mode: Mode) -> String {
         let gap = following.offset_m - last_offset;
         if gap <= 1e-6 {
             text.push_str(&format!("，{next_action}"));
+        } else if indoors && gap < 4.0 {
+            text.push_str(&format!("，随后{next_action}"));
         } else {
             let distance = spoken_distance(gap);
             text.push_str(&format!("，前行 {distance} 米后{next_action}"));
